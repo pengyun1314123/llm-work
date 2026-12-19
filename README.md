@@ -3,7 +3,7 @@
 多模型接入 + 内置多种 Agent + 对话框交互的全能助理。**S0–S5 完整可运行闭环**：
 意图路由 → Agent 执行 → 工具调用（内置/MCP/沙箱/RAG）→ 人工确认 → 多 Agent 协作 → 生成式 UI，
 全程 AG-UI 风格 SSE 事件流，支持断线续传、智能选模、成本控制、语音/图片、定时任务、插件与可视化编排。
-已具备长期记忆、JWT 多租户隔离、OpenTelemetry 可观测、Redis 存储分层（会话/任务跨重启，降级内存）与可恢复任务（工作流异步执行 + MQ 完成通知）。**31 个测试全通过**。
+已具备长期记忆、JWT 多租户隔离、OpenTelemetry 可观测、Redis 存储分层（会话/任务跨重启，降级内存）与可恢复任务（工作流异步执行 + MQ 完成通知）、Redis 管理页（数据查看/编辑 + Topic 状态）。**39 个测试全通过**。
 
 ## 架构
 
@@ -71,6 +71,7 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | **RAG 知识库**（句级智能切分：中英句边界对齐 + PDF 断词修复 + 缩写保护；智谱 embedding + Qdrant；本地/远端双知识源混合召回） | P2/S4 | `backend/rag.py` |
 | **知识库管理页**（文件导入 md/txt/pdf、片段级增删改即重新向量化、智谱远端库绑定、检索试验场） | S4+ | `frontend/kb.html` |
 | **调试系统页**（长期记忆权重/使用详情、短期记忆时间线、会话上下文结构体预览） | S7 | `backend/debug.py` `frontend/debug.html` |
+| **Redis 管理页**（llmwork:* 数据概览/键浏览/在线编辑/删除/改 TTL，编辑保留原 TTL；Topic 状态：生产者/消费者登记、实时订阅数、最近消息环形日志；仅 admin，Redis 不可用时兜底查看内存数据） | S12 | `backend/redisadmin.py` `frontend/redis.html` |
 | **代码沙箱**（AST 白名单 + 受限 builtins） | P2/S4 | `backend/sandbox.py` |
 | **语音输入 / 朗读**（Web Speech API） | P2/S5 | 前端 `index.html` |
 | **图片理解多模态**（glm-4v-flash） | P2/S5 | `backend/vision.py` |
@@ -107,6 +108,9 @@ cd /Users/apple/Desktop/gh_work/llm-work
 - `POST /api/rag/ingest` / `POST /api/rag/search` / `GET /api/rag/stats` — RAG 知识库
 - `POST /api/kb/upload`（md/txt/pdf 文件导入）· `GET/PUT/DELETE /api/kb/chunks`（片段级 CRUD，编辑即重新向量化）· `GET /api/kb/documents` · `DELETE /api/kb/document` · `POST /api/kb/search`（检索试验场）· `GET /api/kb/remote` / `POST /api/kb/remote/bind`（智谱远端知识库绑定，rag_search 混合召回本地+远端）
 - `GET /api/debug/profile` / `GET /api/debug/memory` / `GET /api/debug/threads[/{tid}]` — 调试系统（用户档案/长期记忆权重详情/短期记忆与会话上下文结构体；仅登录用户，按用户隔离）
+- `GET /api/redisadmin/overview` / `GET /api/redisadmin/keys` / `GET /api/redisadmin/key` — Redis 管理概览 / 键列表（SCAN）/ 键详情（仅 admin；只允许 llmwork:* 前缀）
+- `PUT /api/redisadmin/key`（编辑：string 整值 / hash 整表或单字段 / list·set 整表；未显式传 TTL 时保留原 TTL）· `POST /api/redisadmin/key/ttl` · `DELETE /api/redisadmin/key` — 键编辑 / 改 TTL / 删除
+- `GET /api/redisadmin/topics` — Topic 状态（只查 llmwork:notify:{uid}：生产者/消费者代码登记、PUBSUB 实时订阅数、桥接与 PushBus 统计、生产侧最近 100 条消息环形日志）
 - `GET /api/events` — 主动消息推送 SSE（定时任务推送 + 后台任务完成/失败 MQ 事件；支持 `?token=` 查询参数鉴权，供 EventSource 使用）
 - `GET /api/tasks[?status=]` / `POST /api/tasks/{id}/resume` / `POST /api/tasks/{id}/cancel` — 可恢复任务列表 / 手动继续 / 放弃
 - `GET/PUT /api/settings` — 用户设置（`resumeUnfinished`：重启后自动继续未完成任务，存 Redis）
@@ -120,10 +124,10 @@ cd /Users/apple/Desktop/gh_work/llm-work
 
 ```bash
 cd backend
-~/.local/bin/python3.11 -m pytest tests/ -q       # 31 passed（含真实 API 端到端）
+~/.local/bin/python3.11 -m pytest tests/ -q       # 39 passed（含真实 API 端到端）
 ```
 
-> **手动验收**：完整功能测试清单（S1–S11 共 108 项，含操作步骤、curl 命令与预期结果）见
+> **手动验收**：完整功能测试清单（S1–S12 共 122 项，含操作步骤、curl 命令与预期结果）见
 > [`docs/S0-S5测试清单.md`](docs/S0-S5测试清单.md)。
 
 ## 演示入口
@@ -133,6 +137,7 @@ cd backend
 - **语音/图片**：composer 左侧 🎤 语音输入、🖼️ 上传图片走视觉模型；右侧 🔊 开启朗读。
 - **编排**：点 topbar 🧩 编排，添加节点排序、配置插件、保存并执行工作流；面板内还有"📚 我的私有知识库"快速入库区（完整管理页见 `frontend/kb.html`：文件导入/片段编辑/智谱远端库绑定）。
 - **调试系统**：打开 `frontend/debug.html`（或 Agent 后台【🔍 调试系统】），登录后查看长期记忆权重、短期记忆时间线与会话上下文结构体。
+- **Redis 管理**：打开 `frontend/redis.html`（仅 admin，admin123），可查看/编辑/删除 llmwork:* 数据、手动改 TTL，并观察 Topic（llmwork:notify:*）的生产者/消费者与最近消息；跑一个工作流后回来刷新，最近消息日志就会出现 MQ 事件。
 - MCP 工具由后端以 stdio 自动拉起 `mcp_server/tools_server.py`（calculate/now/echo）。
 
 ## 目录
@@ -143,6 +148,7 @@ backend/
   logging_setup.py       分级日志（logs/ 目录，按天滚动，保留 14 天）
   registry.py            动态注册中心（自定义 Agent 热插拔 + MCP 服务注册，数据 .traces/agents.json 与 mcp_servers.json）
   debug.py               调试系统（长期记忆/短期记忆/会话上下文结构体，仅登录用户）
+  redisadmin.py          Redis 管理与 Topic 状态 API（llmwork:* 键查看/编辑/删除 + 生产消费观测，仅 admin）
   orchestrator.py        编排核心（HITL / 委派 / RAG / A2UI / 多模态 / 插件注入）
   mcp_client.py + mcp_server/tools_server.py   MCP 真工具
   memory.py              长期记忆（mem0 + 本地 Qdrant，数据 .mem0_data/；写入闸门/摘要抽取/异步写入/权重遗忘/容量上限）
@@ -159,8 +165,8 @@ backend/
   store.py               统一存储层（Redis 优先 + 内存降级：会话/run 缓冲/任务/设置/MQ Pub-Sub）
   tasks.py               可恢复任务注册表（状态机 + 启动恢复 + 手动继续/放弃）
   a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
-  tests/                 31 个测试
-frontend/   对话页（index.html）+ Agent 后台（agents.html）+ 调试系统（debug.html）+ 知识库管理（kb.html）+ 验证规划（README.md）
+  tests/                 39 个测试
+frontend/   对话页（index.html）+ Agent 后台（agents.html）+ 调试系统（debug.html）+ 知识库管理（kb.html）+ Redis 管理（redis.html）+ 验证规划（README.md）
 docs/       开源调研、特性清单与选型建议
 ```
 
@@ -215,6 +221,7 @@ docs/       开源调研、特性清单与选型建议
 - 真实联网搜索工具（现 `web_search` 为模拟返回）
 - Langfuse / OTLP 远程 trace 导出（现落本地 JSONL）
 - 任务队列换 Redis Stream / Celery（现为 asyncio 后台任务 + Pub/Sub 通知，单进程内；多 worker 水平扩展需上真队列）
+- Pub/Sub 消息历史持久化（Pub/Sub 即发即失，现为生产侧最近 100 条进程内环形日志 + 计数器，重启清零；跨重启可查需换 Redis Stream）
 - 内置 4 个 Agent 的可视化编辑/删除（现为代码内置，仅自定义 Agent 可视化管理；如需可加"覆盖配置"层）
 - Qdrant 换 Server 独立部署模式（现为 local 嵌入式，单进程文件锁，不可双实例同时跑）
 - 接入真实 RAGFlow 知识库、语音 TTS 换云端高质量音色
