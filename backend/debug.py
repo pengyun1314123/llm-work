@@ -52,6 +52,10 @@ def _user_threads(user_id: str) -> list[dict]:
     if not _threads_store:
         return []
     prefix = user_id + "::"
+    if hasattr(_threads_store, "for_user"):
+        pairs = list(_threads_store.for_user(user_id))
+    else:
+        pairs = [(k, t) for k, t in _threads_store.items() if k.startswith(prefix)]
     return [
         {
             "id": key.removeprefix(prefix),
@@ -59,8 +63,7 @@ def _user_threads(user_id: str) -> list[dict]:
             "createdAt": t.created_at,
             "messageCount": len(t.messages),
         }
-        for key, t in sorted(_threads_store.items(), key=lambda x: -x[1].created_at)
-        if key.startswith(prefix)
+        for key, t in sorted(pairs, key=lambda x: -x[1].created_at)
     ]
 
 

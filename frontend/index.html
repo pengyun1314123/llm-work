@@ -151,6 +151,7 @@
     <div class="controls">
       <span class="agent-chip" id="userChip" style="cursor:pointer" onclick="toggleLogin()" title="点击登录">👤 匿名</span>
       <span class="agent-chip" id="costChip" style="cursor:pointer" onclick="showCost()" title="查看成本看板">💰 --</span>
+      <span class="agent-chip" style="cursor:pointer" onclick="openTasks()" title="可恢复任务：查看/继续/放弃未完成任务">📋 任务</span>
       <span class="agent-chip" style="cursor:pointer" onclick="openOrchestrator()" title="可视化编排">🧩 编排</span>
       <span class="agent-chip" style="cursor:pointer" onclick="location.href='agents.html'" title="查看已连接 Agent 列表">⚙️ Agent 后台</span>
       <span class="agent-chip" style="cursor:pointer" onclick="location.href='debug.html'" title="调试系统：记忆与上下文">🔍 调试</span>
@@ -227,6 +228,24 @@
     <div id="orchResult" class="orch-result" style="display:none"></div>
   </div>
 </div>
+<div class="modal" id="taskModal">
+  <div class="modal-box" style="max-width:560px">
+    <h3>📋 可恢复任务 <span id="taskBackend" style="font-size:12px;font-weight:400;color:var(--muted)"></span></h3>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+      同步对话任务断开即失败，可在此手动继续；工作流为后台异步任务，完成后经通知通道推送。
+      存储默认 Redis，不可用自动降级内存（会话/任务跨重启保留依赖 Redis）。
+    </div>
+    <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:10px;cursor:pointer">
+      <input type="checkbox" id="resumeUnfinishedChk" onchange="saveResumeSetting()">
+      服务重启后自动继续我的未完成任务（存 Redis，跨重启生效）
+    </label>
+    <div id="taskList" style="max-height:340px;overflow-y:auto"></div>
+    <div class="row" style="margin-top:10px">
+      <button class="ghost" onclick="closeTaskModal()">关闭</button>
+      <button class="ghost" onclick="loadTasks()">🔄 刷新</button>
+    </div>
+  </div>
+</div>
 <script>
 const API = "http://127.0.0.1:8000";
 let currentThread = null, busy = false, currentAssistantEl = null;
@@ -251,6 +270,7 @@ function setAgentChipForced(){
 }
 let lastEventId = 0, currentRunId = null;  // 断点续传状态
 let token = localStorage.getItem("llmwork_token") || "";
+const escHtml=s=>String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 function authHeaders(){ return token ? {"Authorization":"Bearer "+token} : {}; }
 function toggleLogin(){ document.getElementById("loginModal").classList.add("show"); }
 function closeLogin(){ document.getElementById("loginModal").classList.remove("show"); }
@@ -258,10 +278,81 @@ async function doLogin(){
   const u=document.getElementById("loginUser").value, p=document.getElementById("loginPass").value;
   const r=await fetch(API+"/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:u,password:p})});
   if(r.ok){ const j=await r.json(); token=j.token; localStorage.setItem("llmwork_token",token);
-    document.getElementById("userChip").textContent="👤 "+j.name; closeLogin(); newThread(); }
+    document.getElementById("userChip").textContent="👤 "+j.name; closeLogin(); newThread(); subscribeEvents(); }
   else { alert("登录失败"); }
 }
-function doLogout(){ token=""; localStorage.removeItem("llmwork_token"); document.getElementById("userChip").textContent="👤 匿名"; closeLogin(); newThread(); }
+function doLogout(){ token=""; localStorage.removeItem("llmwork_token"); document.getElementById("userChip").textContent="👤 匿名"; closeLogin(); newThread(); if(evtSource){evtSource.close();evtSource=null;} }
+
+// ---- MQ 通知订阅：/api/events（后台任务完成/失败、定时任务推送）----
+let evtSource=null;
+function subscribeEvents(){
+  if(evtSource||!token)return;
+  evtSource=new EventSource(API+"/api/events?token="+encodeURIComponent(token));
+  evtSource.onmessage=(ev)=>{
+    try{
+      const d=JSON.parse(ev.data);
+      const t=(d.type||"").toLowerCase();
+      if(t.startsWith("task_")||t==="schedule_push"){
+        toast((d.message||d.type||"通知"), t.includes("failed")?"#c0392b":(t.includes("resumed")?"#e67e22":"#27ae60"));
+        if(document.getElementById("taskModal").classList.contains("show")) loadTasks();
+      }
+    }catch(e){}
+  };
+}
+function toast(msg,color){
+  const t=document.createElement("div");
+  t.style.cssText="position:fixed;top:60px;right:20px;z-index:999;background:"+color+";color:#fff;padding:10px 14px;border-radius:8px;font-size:13px;box-shadow:0 4px 12px rgba(0,0,0,.2);max-width:320px";
+  t.textContent=msg; document.body.appendChild(t);
+  setTimeout(()=>t.remove(),5000);
+}
+
+// ---- 可恢复任务管理（断点任务：继续/放弃 + 自动继续设置）----
+async function openTasks(){
+  document.getElementById("taskModal").classList.add("show");
+  loadTasks();
+}
+function closeTaskModal(){ document.getElementById("taskModal").classList.remove("show"); }
+async function loadTasks(){
+  const box=document.getElementById("taskList");
+  try{
+    const j=await (await fetch(API+"/api/tasks",{headers:authHeaders()})).json();
+    if(j.error||!j.tasks){ box.innerHTML='<div style="color:var(--muted);font-size:13px">登录后查看任务（Redis 状态见 /api/health）</div>'; return; }
+    document.getElementById("taskBackend").textContent="存储后端："+(j.backend||"?");
+    if(!j.tasks.length){ box.innerHTML='<div style="color:var(--muted);font-size:13px">暂无任务记录</div>'; }
+    else{
+      const badge=s=>({"running":"<span style='color:#2980b9'>● 执行中</span>","done":"<span style='color:#27ae60'>✓ 完成</span>",
+        "failed":"<span style='color:#c0392b'>✕ 失败</span>","interrupted":"<span style='color:#e67e22'>⏸ 已中断</span>",
+        "cancelled":"<span style='color:#95a5a6'>— 已放弃</span>"}[s]||s);
+      box.innerHTML=j.tasks.map(t=>`<div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:6px;font-size:13px">
+        <div style="display:flex;gap:8px;align-items:center"><b>${escHtml(t.label||t.runId)}</b>${badge(t.status)}
+          <span style="color:var(--muted);font-size:11px;margin-left:auto">${t.type}${t.progress?(" · "+t.progress):""}</span></div>
+        ${t.error?`<div style="color:#c0392b;font-size:11px;margin-top:3px">${escHtml(t.error)}</div>`:""}
+        <div style="margin-top:6px;display:flex;gap:6px">
+          ${(t.status==="interrupted"||t.status==="failed")?`<button class="ghost" onclick="resumeTask('${t.runId}')">▶ 继续</button>
+          <button class="ghost" onclick="cancelTask('${t.runId}')">✕ 放弃</button>`:""}
+          ${t.status==="done"&&t.result?`<span style="color:var(--muted);font-size:11px">结果已存（${String(t.result).length} 字）</span>`:""}
+        </div></div>`).join("");
+    }
+    // 设置回显
+    const s=await (await fetch(API+"/api/settings",{headers:authHeaders()})).json();
+    if(!s.error) document.getElementById("resumeUnfinishedChk").checked=!!s.resumeUnfinished;
+  }catch(e){ box.innerHTML='<div style="color:#c0392b;font-size:13px">加载失败：'+e.message+"</div>"; }
+}
+async function resumeTask(id){
+  const r=await fetch(API+"/api/tasks/"+id+"/resume",{method:"POST",headers:authHeaders()});
+  const j=await r.json(); if(!r.ok||!j.ok){ alert("继续失败："+(j.error||r.status)); return; }
+  toast("任务已重新开始执行","#e67e22"); loadTasks();
+}
+async function cancelTask(id){
+  const r=await fetch(API+"/api/tasks/"+id+"/cancel",{method:"POST",headers:authHeaders()});
+  const j=await r.json(); if(!r.ok||!j.ok){ alert("操作失败："+(j.error||r.status)); return; }
+  loadTasks();
+}
+async function saveResumeSetting(){
+  const v=document.getElementById("resumeUnfinishedChk").checked;
+  await fetch(API+"/api/settings",{method:"PUT",headers:{...authHeaders(),"Content-Type":"application/json"},body:JSON.stringify({resumeUnfinished:v})});
+  toast(v?"已开启：重启后自动继续未完成任务":"已关闭：重启后任务待手动继续","#2980b9");
+}
 async function refreshUser(){
   if(!token)return;
   try{ const j=await (await fetch(API+"/api/me",{headers:authHeaders()})).json();
@@ -397,13 +488,14 @@ async function saveWorkflow(){
   }catch(e){alert("保存失败："+e.message);}
 }
 async function runWorkflow(){
-  const result=document.getElementById("orchResult"); result.style.display="block"; result.textContent="执行中…";
+  const result=document.getElementById("orchResult"); result.style.display="block"; result.textContent="提交中…";
   try{
     if(!currentWorkflowId){ await saveWorkflow(); }
     if(!currentWorkflowId){ result.textContent="请先保存工作流"; return; }
     const j=await (await fetch(API+"/api/workflows/"+currentWorkflowId+"/run",{method:"POST",headers:authHeaders()})).json();
     if(j.error){ result.textContent="错误："+j.error; return; }
-    result.textContent=(j.steps||[]).map(s=>`[${s.agent_id}]\n${s.output}`).join("\n\n")||"（无输出）";
+    // 异步任务模式：立即返回 taskId，完成后经 /api/events MQ 通知（右上角 toast）
+    result.textContent="✅ 已提交后台执行（任务 "+(j.taskId||"")+"）\n逐节点依次调用 Agent，完成后会在右上角弹出完成通知；\n也可在 topbar【📋 任务】中查看进度。";
   }catch(e){ result.textContent="执行失败："+e.message; }
 }
 function el(tag, cls, text){ const e=document.createElement(tag); if(cls)e.className=cls; if(text!==undefined)e.textContent=text; return e; }
@@ -704,7 +796,7 @@ document.getElementById("input").addEventListener("keydown",e=>{
   if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}
 });
 document.getElementById("speakBtn").classList.add("off"); document.getElementById("speakBtn").textContent="🔇";
-checkHealth(); loadThreads(); refreshUser(); refreshCostChip(); loadAgentNames();
+checkHealth(); loadThreads(); refreshUser(); refreshCostChip(); loadAgentNames(); subscribeEvents();
 </script>
 </body>
 </html>

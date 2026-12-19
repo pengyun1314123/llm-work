@@ -9,6 +9,7 @@ import os
 import json
 import time
 import uuid
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -31,8 +32,10 @@ from memory import search_facts, all_facts, add_fact
 from auth import authenticate, issue_token, user_from_header, User
 from observability import list_traces, get_trace
 from a2a import card_document
-from resume import RunStore
+from resume import RunStore, RunBuffer, BufferedEvent
 from routing_policy import cost_summary
+from store import store
+import tasks as taskmgr
 import registry
 import rag
 import scheduler
@@ -55,7 +58,7 @@ def scoped_thread_id(user_id: str, thread_id: str) -> str:
     return f"{user_id}::{thread_id}"
 
 
-# ---- 内存会话存储（演示用；生产可换 Redis）----
+# ---- 会话存储：内存缓存 + Redis 写穿（Redis 不可用自动降级纯内存）----
 @dataclass
 class Thread:
     id: str
@@ -63,8 +66,96 @@ class Thread:
     created_at: float = field(default_factory=time.time)
 
 
-_threads: dict[str, Thread] = {}
-_run_store = RunStore()
+class ThreadRegistry:
+    """会话注册表：读时缓存未命中 → 从 Store 加载（跨重启恢复）；写时写穿 Store。
+
+    兼容原 dict 用法（setdefault/get/items/pop），对现有代码透明。
+    """
+
+    def __init__(self, st):
+        self._cache: dict[str, Thread] = {}
+        self.store = st
+
+    def _from_stored(self, key: str, data: dict) -> Thread:
+        t = Thread(id=key, messages=data.get("messages", []), created_at=data.get("created_at", time.time()))
+        self._cache[key] = t
+        return t
+
+    def setdefault(self, key: str, default: Thread) -> Thread:
+        if key in self._cache:
+            return self._cache[key]
+        uid, _, tid = key.partition("::")
+        data = self.store.get_thread(uid, tid)
+        if data:
+            return self._from_stored(key, data)
+        self._cache[key] = default
+        return default
+
+    def get(self, key: str, default=None):
+        if key in self._cache:
+            return self._cache[key]
+        uid, _, tid = key.partition("::")
+        data = self.store.get_thread(uid, tid)
+        if data:
+            return self._from_stored(key, data)
+        return default
+
+    def for_user(self, uid: str):
+        """某用户的全部会话：内存缓存 + Store 惰性加载合并。"""
+        seen = set()
+        for key in list(self._cache.keys()):
+            if key.startswith(uid + "::"):
+                seen.add(key)
+                yield key, self._cache[key]
+        for rec in self.store.list_threads(uid):
+            key = f"{uid}::{rec['id']}"
+            if key not in seen:
+                seen.add(key)
+                yield key, self._from_stored(key, rec)
+
+    def pop(self, key: str, default=None):
+        uid, _, tid = key.partition("::")
+        self.store.delete_thread(uid, tid)
+        return self._cache.pop(key, default)
+
+    def persist(self, key: str) -> None:
+        """会话有更新后写穿 Redis（每轮 RUN_FINISHED 调一次，非每条消息）。"""
+        t = self._cache.get(key)
+        if not t:
+            return
+        uid, _, tid = key.partition("::")
+        self.store.save_thread(uid, tid, t.messages, t.created_at)
+
+
+_threads = ThreadRegistry(store)
+
+
+class ResilientRunStore(RunStore):
+    """续传缓冲：内存优先（带实时 cond 等待），miss 时从 Redis 重建（跨重启回放）。"""
+
+    def create(self, run_id: str, owner: str = "anonymous") -> RunBuffer:
+        buf = super().create(run_id, owner)
+        store.register_run(run_id, owner)
+        return buf
+
+    def get(self, run_id: str) -> RunBuffer | None:
+        buf = super().get(run_id)
+        if buf:
+            return buf
+        data = store.load_run(run_id)
+        if not data:
+            return None
+        buf = RunBuffer(run_id=run_id, owner=data["owner"], done=data["done"])
+        for i, body in enumerate(data["frames"], 1):
+            buf.events.append(BufferedEvent(seq=i, frame=f"id: {i}\n{body}"))
+        if data["done"]:
+            buf.mark_done()
+        self._runs[run_id] = buf
+        log.info("run 缓冲从 Redis 重建（跨重启续传）runId=%s frames=%d", run_id, len(data["frames"]))
+        return buf
+
+
+_run_store = ResilientRunStore()
 
 
 @asynccontextmanager
@@ -86,6 +177,37 @@ async def lifespan(app: FastAPI):
             pass
     # 启动定时任务调度器
     scheduler.start_scheduler()
+    # 存储层：Redis 优先，不可用降级内存
+    log.info("存储后端：%s%s", store.backend,
+             f"（Redis 不可用，降级内存：{store.error}）" if store.backend == "memory" else "")
+    # MQ 桥接：Redis Pub/Sub → 进程内 PushBus（后台线程收，call_soon_threadsafe 投递）
+    if store.backend == "redis":
+        _loop = asyncio.get_running_loop()
+
+        def _mq_bridge():
+            ps = store.subscribe_bridge()
+            if not ps:
+                return
+            for msg in ps.listen():
+                if msg.get("type") != "pmessage":
+                    continue
+                try:
+                    uid = str(msg.get("channel", "")).rsplit(":", 1)[-1]
+                    payload = json.loads(msg.get("data", "{}"))
+                    _loop.call_soon_threadsafe(scheduler.push_bus.publish, uid, payload)
+                except Exception:
+                    continue
+
+        threading.Thread(target=_mq_bridge, daemon=True, name="mq-bridge").start()
+        log.info("MQ 桥接已启动（Redis Pub/Sub llmwork:notify:* → /api/events）")
+    # 可恢复任务：处理跨重启遗留（AUTO_RESUME_TASKS=1 全局自动继续，否则按用户设置）
+    _auto_resume = os.environ.get("AUTO_RESUME_TASKS", "0") in ("1", "true")
+    try:
+        rec_stats = taskmgr.recover_tasks(_auto_resume)
+        if rec_stats.get("resumed") or rec_stats.get("interrupted"):
+            log.info("任务恢复：%s", rec_stats)
+    except Exception as e:
+        log.warning("任务恢复失败（不影响服务启动）：%s", e)
     # 恢复动态注册的自定义 Agent 与 MCP 服务（热插拔，重启不丢）
     n_agents = registry.load_agents()
     n_servers = len([s for s in registry.all_servers() if s["id"] != registry.BUILTIN_SERVER_ID])
@@ -301,7 +423,12 @@ async def trace_detail(trace_id: str):
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "providers": {n: provider_ready(p) for n, p in PROVIDERS.items()}}
+    return {
+        "status": "ok",
+        "providers": {n: provider_ready(p) for n, p in PROVIDERS.items()},
+        "store": store.backend,  # redis | memory（Redis 不可用自动降级）
+        "autoResume": os.environ.get("AUTO_RESUME_TASKS", "0") in ("1", "true"),
+    }
 
 
 @app.get("/api/cost")
@@ -431,7 +558,7 @@ async def list_threads(user: User = Depends(current_user)):
     return {
         "threads": [
             {"id": t.id.removeprefix(prefix), "createdAt": t.created_at, "messageCount": len(t.messages)}
-            for key, t in sorted(_threads.items(), key=lambda x: -x[1].created_at)
+            for key, t in sorted(_threads.for_user(user.id), key=lambda x: -x[1].created_at)
             if key.startswith(prefix)
         ]
     }
@@ -511,76 +638,25 @@ async def chat(req: ChatRequest, request: Request, user: User = Depends(current_
     history = list(thread.messages)
     log.info("chat 新建 run user=%s runId=%s history_len=%d", user_id, run_id, len(history))
 
+    # 任务登记（可恢复任务：进程重启遗留的 running 由启动恢复/用户按钮处理）
+    taskmgr.start_task(run_id, user_id, "chat", raw_thread, req.model_dump(), label=req.message[:40])
+
     async def produce():
-        """后台执行：Agent 事件写入缓冲区，执行完标记 done。"""
-        assistant_text = ""
-        _t0 = time.perf_counter()
-        try:
-            # 加载长期记忆（阻塞调用丢线程池）
-            try:
-                memories = await asyncio.to_thread(search_facts, user_id, req.message, 5)
-                if memories:
-                    log.info("记忆加载 user=%s runId=%s count=%d", user_id, run_id, len(memories))
-            except Exception as e:
-                log.warning("记忆加载失败（降级为空）user=%s: %s", user_id, e)
-                memories = []
-
-            async def memory_writer(uid, user_msg, assistant_msg):
-                """业内标准写入管线（三层）：
-                ① 廉价启发式闸门（瞬时，零成本）→ ② mem0 LLM 语义抽取
-                （ADD/UPDATE/DELETE/NOOP，去重+过时覆盖）→ ③ 后台异步写入
-                （不阻塞 RUN_FINISHED，写入延迟由用户无感知地承担）。"""
-                from memory import is_worth_memorizing, add_conversation
-                if not is_worth_memorizing(user_msg, assistant_msg):
-                    return 0
-                def _write():
-                    try:
-                        add_conversation(uid, user_msg, assistant_msg)
-                        log.info("长期记忆写入 user=%s msg_len=%d", uid, len(user_msg))
-                        return 1
-                    except Exception as e:
-                        log.warning("长期记忆写入失败（不影响回复）user=%s: %s", uid, e)
-                        return 0
-                asyncio.create_task(asyncio.to_thread(_write))
-                return 1  # 已调度（异步执行）
-
-            async for event in run_agent(
-                user_message=req.message,
-                history=history,
-                thread_id=thread_id,
-                provider=req.provider,
-                model=req.model,
-                user_id=user_id,
-                memories=memories,
-                on_memory_write=memory_writer,
-                run_id=run_id,
-                auto_model=req.autoModel,
-                image=req.image,
-                force_agent_id=req.agentId,
-            ):
-                async with buf.cond:
-                    buf.append(SSEEncoder.encode(event))
-                    buf.cond.notify_all()
-                if event.type == "TEXT_MESSAGE_CONTENT":
-                    assistant_text += event.raw_event.get("delta", "")
-                if event.type == "RUN_FINISHED":
-                    thread.messages.append({"role": "user", "content": req.message})
-                    if assistant_text:
-                        thread.messages.append({"role": "assistant", "content": assistant_text})
-        except Exception as e:
-            log.exception("chat 执行失败 runId=%s user=%s: %s", run_id, user_id, e)
-            err = SSEEncoder.encode(run_error(thread_id, run_id, str(e)))
-            async with buf.cond:
-                buf.append(err)
-                buf.cond.notify_all()
-        finally:
-            async with buf.cond:
-                buf.mark_done()
-                buf.cond.notify_all()
-            log.info(
-                "chat 执行结束 runId=%s user=%s 回复长度=%d 耗时=%.1fs",
-                run_id, user_id, len(assistant_text), time.perf_counter() - _t0,
-            )
+        await execute_chat_run(
+            user_id=user_id,
+            raw_thread=raw_thread,
+            thread_id=thread_id,
+            run_id=run_id,
+            buf=buf,
+            message=req.message,
+            history=history,
+            provider=req.provider,
+            model=req.model,
+            agent_id=req.agentId,
+            auto_model=req.autoModel,
+            image=req.image,
+            notify_user=False,  # 交互式同步流：用户在线看着，不需要 MQ 完成通知
+        )
 
     task = asyncio.create_task(produce())
 
@@ -616,6 +692,121 @@ async def chat(req: ChatRequest, request: Request, user: User = Depends(current_
             "X-Run-Id": run_id,
         },
     )
+
+
+# 持有后台任务强引用（asyncio 对 task 只持弱引用，官方建议显式持有防 GC 中断）
+_bg_tasks: set = set()
+
+
+def _spawn_bg(coro):
+    """创建后台任务并持有引用，结束时自动移除。"""
+    t = asyncio.create_task(coro)
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+    return t
+
+
+async def execute_chat_run(
+    *, user_id: str, raw_thread: str, thread_id: str, run_id: str, buf: RunBuffer,
+    message: str, history: list, provider: str | None, model: str | None,
+    agent_id: str | None, auto_model: bool, image: str | None,
+    notify_user: bool,
+):
+    """chat Agent 执行体（chat 端点与任务恢复共用）。
+
+    - buf 由调用方创建并传入：端点路径 stream() 与执行体共享同一缓冲；
+      恢复路径由执行器新建缓冲（Redis 帧同步重置）。
+    - 事件写内存缓冲（实时 SSE）+ Redis 写穿（跨重启续传回放）；
+    - RUN_FINISHED 后落会话消息（Redis 写穿）与任务终态；
+    - notify_user=True（后台任务/自动恢复执行）→ 完成或失败都发 MQ 事件给前端。
+    """
+    thread = _threads.setdefault(thread_id, Thread(id=thread_id))
+    assistant_text = ""
+    _t0 = time.perf_counter()
+    error = ""
+    try:
+        # 加载长期记忆（阻塞调用丢线程池）
+        try:
+            memories = await asyncio.to_thread(search_facts, user_id, message, 5)
+            if memories:
+                log.info("记忆加载 user=%s runId=%s count=%d", user_id, run_id, len(memories))
+        except Exception as e:
+            log.warning("记忆加载失败（降级为空）user=%s: %s", user_id, e)
+            memories = []
+
+        async def memory_writer(uid, user_msg, assistant_msg):
+            """业内标准写入管线（三层）：
+            ① 廉价启发式闸门（瞬时，零成本）→ ② mem0 LLM 语义抽取
+            （ADD/UPDATE/DELETE/NOOP，去重+过时覆盖）→ ③ 后台异步写入
+            （不阻塞 RUN_FINISHED，写入延迟由用户无感知地承担）。"""
+            from memory import is_worth_memorizing, add_conversation
+            if not is_worth_memorizing(user_msg, assistant_msg):
+                return 0
+            def _write():
+                try:
+                    add_conversation(uid, user_msg, assistant_msg)
+                    log.info("长期记忆写入 user=%s msg_len=%d", uid, len(user_msg))
+                    return 1
+                except Exception as e:
+                    log.warning("长期记忆写入失败（不影响回复）user=%s: %s", uid, e)
+                    return 0
+            asyncio.create_task(asyncio.to_thread(_write))
+            return 1  # 已调度（异步执行）
+
+        async for event in run_agent(
+            user_message=message,
+            history=history,
+            thread_id=thread_id,
+            provider=provider,
+            model=model,
+            user_id=user_id,
+            memories=memories,
+            on_memory_write=memory_writer,
+            run_id=run_id,
+            auto_model=auto_model,
+            image=image,
+            force_agent_id=agent_id,
+        ):
+            body = SSEEncoder.encode(event)
+            async with buf.cond:
+                buf.append(body)
+                buf.cond.notify_all()
+            await asyncio.to_thread(store.append_frame, run_id, body)  # Redis 写穿
+            if event.type == "TEXT_MESSAGE_CONTENT":
+                assistant_text += event.raw_event.get("delta", "")
+            if event.type == "RUN_FINISHED":
+                thread.messages.append({"role": "user", "content": message})
+                if assistant_text:
+                    thread.messages.append({"role": "assistant", "content": assistant_text})
+                _threads.persist(thread_id)  # 会话写穿 Redis（跨重启保留）
+    except Exception as e:
+        error = str(e)
+        log.exception("chat 执行失败 runId=%s user=%s: %s", run_id, user_id, e)
+        err = SSEEncoder.encode(run_error(thread_id, run_id, error))
+        async with buf.cond:
+            buf.append(err)
+            buf.cond.notify_all()
+        await asyncio.to_thread(store.append_frame, run_id, err)
+    finally:
+        async with buf.cond:
+            buf.mark_done()
+            buf.cond.notify_all()
+        await asyncio.to_thread(store.mark_run_done, run_id, error)
+        # 任务终态 + MQ 通知（仅后台/恢复执行时通知，交互流不推）
+        if error:
+            taskmgr.finish_task(run_id, "failed", error)
+            if notify_user:
+                taskmgr.notify(user_id, {"type": "task_failed", "kind": "chat", "runId": run_id,
+                                         "threadId": raw_thread, "message": f"任务执行失败：{error[:120]}"})
+        else:
+            taskmgr.finish_task(run_id, "done")
+            if notify_user:
+                taskmgr.notify(user_id, {"type": "task_finished", "kind": "chat", "runId": run_id,
+                                         "threadId": raw_thread, "message": "上次未完成任务已继续完成"})
+        log.info(
+            "chat 执行结束 runId=%s user=%s 回复长度=%d 耗时=%.1fs error=%s",
+            run_id, user_id, len(assistant_text), time.perf_counter() - _t0, error[:80],
+        )
 
 
 @app.get("/api/memory")
@@ -817,8 +1008,17 @@ async def kb_remote_bind(req: KBBindRequest, user: User = Depends(current_user))
 
 
 @app.get("/api/events")
-async def events(user: User = Depends(current_user)):
-    """主动消息推送通道（SSE）：定时任务到点执行后往这里推。"""
+async def events(request: Request, user: User = Depends(current_user)):
+    """主动消息推送通道（SSE）：定时任务推送 + 后台任务完成/失败的 MQ 事件。
+
+    支持 ?token= 查询参数鉴权（浏览器 EventSource 无法自定义 Header）。
+    """
+    if user.id == "anonymous":
+        from auth import verify_token
+        u = verify_token(request.query_params.get("token", ""))
+        if not u:
+            raise HTTPException(401, "事件通道需要登录后使用")
+        user = u
     q = scheduler.push_bus.subscribe(user.id)
 
     async def gen():
@@ -837,6 +1037,88 @@ async def events(user: User = Depends(current_user)):
         gen(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
     )
+
+
+# ---- 可恢复任务（断点任务管理）与用户设置 ----
+
+async def _chat_executor(rec: dict):
+    """chat 任务的恢复执行器：按登记的原始请求重跑（后台执行 + MQ 通知）。"""
+    p = rec.get("payload", {})
+    uid = rec["userId"]
+    await execute_chat_run(
+        user_id=uid,
+        raw_thread=rec.get("threadId", "resumed"),
+        thread_id=f"{uid}::{rec.get('threadId', 'resumed')}",
+        run_id=rec["runId"],
+        buf=_run_store.create(rec["runId"], owner=uid),  # 新缓冲，Redis 帧同步重置
+        message=p.get("message", ""),
+        history=[],  # 恢复重跑不带历史（原会话消息已在执行完成时落库；此轮独立）
+        provider=p.get("provider"),
+        model=p.get("model"),
+        agent_id=p.get("agentId"),
+        auto_model=bool(p.get("autoModel")),
+        image=p.get("image"),
+        notify_user=True,
+    )
+
+
+taskmgr.register_executor("chat", _chat_executor)
+
+
+@app.get("/api/tasks")
+async def list_tasks(status: str | None = None, user: User = Depends(current_user)):
+    if user.id == "anonymous":
+        raise HTTPException(401, "任务列表需要登录后使用")
+    return {
+        "backend": store.backend,
+        "tasks": [
+            {k: t.get(k) for k in ("runId", "type", "threadId", "label", "status", "error",
+                                   "createdAt", "finishedAt", "progress", "result")}
+            for t in taskmgr.list_tasks(user.id, status)
+        ],
+    }
+
+
+@app.post("/api/tasks/{run_id}/resume")
+async def resume_task(run_id: str, user: User = Depends(current_user)):
+    """用户手动继续一个中断/失败的任务（后台重新执行，完成经 MQ 通知）。"""
+    r = taskmgr.resume_task(run_id, user.id)
+    if not r.get("ok"):
+        raise HTTPException(400, r.get("error", "cannot resume"))
+    return r
+
+
+@app.post("/api/tasks/{run_id}/cancel")
+async def cancel_task(run_id: str, user: User = Depends(current_user)):
+    """放弃一个中断/失败的任务。"""
+    r = taskmgr.cancel_task(run_id, user.id)
+    if not r.get("ok"):
+        raise HTTPException(400, r.get("error", "cannot cancel"))
+    return r
+
+
+class SettingsRequest(BaseModel):
+    resumeUnfinished: bool = False
+
+
+@app.get("/api/settings")
+async def get_settings(user: User = Depends(current_user)):
+    if user.id == "anonymous":
+        raise HTTPException(401, "设置需要登录后使用")
+    return {
+        "backend": store.backend,
+        "resumeUnfinished": bool(store.get_setting(user.id, "resumeUnfinished", False)),
+        "serverAutoResume": os.environ.get("AUTO_RESUME_TASKS", "0") in ("1", "true"),
+    }
+
+
+@app.put("/api/settings")
+async def put_settings(req: SettingsRequest, user: User = Depends(current_user)):
+    """页面选项：是否在服务启动后自动继续该用户未完成的任务（存 Redis，跨重启生效）。"""
+    if user.id == "anonymous":
+        raise HTTPException(401, "设置需要登录后使用")
+    store.set_setting(user.id, "resumeUnfinished", req.resumeUnfinished)
+    return {"ok": True, "resumeUnfinished": req.resumeUnfinished, "backend": store.backend}
 
 
 @app.get("/api/schedules")
@@ -899,9 +1181,52 @@ async def workflow_delete(wf_id: str, user: User = Depends(current_user)):
     return {"ok": True}
 
 
+async def _run_workflow_bg(rec: dict):
+    """工作流后台执行体（异步任务）：逐节点跑 Agent，完成/失败发 MQ 事件。"""
+    wf_id = rec["payload"]["workflow_id"]
+    uid = rec["userId"]
+    run_id = rec["runId"]
+    try:
+        wf = workflows.get(wf_id, uid)
+        results = []
+        carry = wf.get("input", "")
+        order = workflows.execution_order(wf)
+        for i, node in enumerate(order):
+            agent_id = node.get("agent_id")
+            prompt = f"{node.get('label', agent_id)}：{carry}" if carry else (node.get("label") or carry)
+            text = ""
+            async for ev in run_agent(
+                user_message=prompt or "请开始",
+                history=[], user_id=uid,
+                force_agent_id=agent_id,
+                thread_id=f"wf::{wf_id}",
+            ):
+                if ev.type == "TEXT_MESSAGE_CONTENT":
+                    text += ev.raw_event.get("delta", "")
+            results.append({"node": node.get("id"), "agent_id": agent_id, "output": text[:800]})
+            carry = text[:1500]
+            store.update_task(run_id, progress=f"{i + 1}/{len(order)}")
+        taskmgr.finish_task(run_id, "done")
+        store.update_task(run_id, result=carry[:2000])
+        taskmgr.notify(uid, {
+            "type": "task_finished", "kind": "workflow", "runId": run_id,
+            "workflowId": wf_id, "message": f"工作流「{rec.get('label', wf_id)}」执行完成",
+            "final": carry[:600], "steps": len(results),
+        })
+        log.info("工作流后台执行完成 runId=%s wf=%s 节点=%d", run_id, wf_id, len(results))
+    except Exception as e:
+        log.exception("工作流后台执行失败 runId=%s wf=%s: %s", run_id, wf_id, e)
+        taskmgr.finish_task(run_id, "failed", str(e))
+        taskmgr.notify(uid, {
+            "type": "task_failed", "kind": "workflow", "runId": run_id,
+            "workflowId": wf_id, "message": f"工作流「{rec.get('label', wf_id)}」执行失败：{str(e)[:120]}",
+        })
+
+
 @app.post("/api/workflows/{wf_id}/run")
 async def workflow_run(wf_id: str, user: User = Depends(current_user)):
-    """执行工作流：按拓扑序依次跑各节点 Agent，输出作为下一节点输入。"""
+    """执行工作流：提交为异步后台任务（长/复杂任务，业内标准），
+    立即返回 taskId，完成后经 MQ（Redis Pub/Sub → /api/events）推送结果。"""
     wf = workflows.get(wf_id, user.id)
     if not wf:
         raise HTTPException(404, "workflow not found")
@@ -909,23 +1234,14 @@ async def workflow_run(wf_id: str, user: User = Depends(current_user)):
     if not ok:
         return JSONResponse(status_code=400, content={"error": msg})
 
-    results = []
-    carry = wf.get("input", "")
-    for node in workflows.execution_order(wf):
-        agent_id = node.get("agent_id")
-        prompt = f"{node.get('label', agent_id)}：{carry}" if carry else (node.get("label") or carry)
-        text = ""
-        async for ev in run_agent(
-            user_message=prompt or "请开始",
-            history=[], user_id=user.id,
-            force_agent_id=agent_id,
-            thread_id=f"wf::{wf_id}",
-        ):
-            if ev.type == "TEXT_MESSAGE_CONTENT":
-                text += ev.raw_event.get("delta", "")
-        results.append({"node": node.get("id"), "agent_id": agent_id, "output": text[:800]})
-        carry = text[:1500]
-    return {"ok": True, "workflow_id": wf_id, "steps": results, "final": carry}
+    run_id = "wf-" + uuid.uuid4().hex[:12]
+    rec = taskmgr.start_task(run_id, user.id, "workflow", f"wf::{wf_id}",
+                             {"workflow_id": wf_id}, label=f"工作流 {wf.get('name', wf_id)}")
+    _spawn_bg(_run_workflow_bg(rec))
+    return {
+        "ok": True, "async": True, "taskId": run_id, "status": "running",
+        "message": "工作流已提交后台执行，完成后经通知通道推送结果",
+    }
 
 
 @app.post("/api/confirm")

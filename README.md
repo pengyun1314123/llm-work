@@ -57,6 +57,10 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | 对话框 UI（流式/工具卡/确认卡/会话切换） | P0 | `frontend/index.html` |
 | **MCP 真实外部工具**（stdio 协议） | P1/S2 | `backend/mcp_client.py` `backend/mcp_server/tools_server.py` |
 | **长期记忆**（mem0 + 本地 Qdrant，应用侧硬隔离） | P1/S2 | `backend/memory.py` |
+| **可恢复任务**（任务注册表：running/done/failed/interrupted；跨重启遗留任务启动恢复，`AUTO_RESUME_TASKS=1` 全局自动继续或按用户设置，页面可手动继续/放弃） | S3+ | `backend/tasks.py` `backend/store.py` |
+| **统一存储层 Redis 优先 + 内存降级**（会话/run 缓冲/任务/用户设置；Redis 不可用自动降级内存，health 上报后端状态） | S3+ | `backend/store.py` |
+| **后台异步任务 + MQ 通知**（工作流改为异步：立即返回 taskId，完成/失败经 Redis Pub/Sub → /api/events 推送前端 toast） | S3+ | `backend/app.py`（_run_workflow_bg） |
+| **记忆写入治理**（三层管线：启发式闸门 → mem0 LLM 语义抽取只存事实摘要（ADD/UPDATE/DELETE/NOOP 去重更新）→ 后台异步写入不阻塞回复；注入截断 120 字；单用户 200 条封顶按权重淘汰） | P1 | `backend/memory.py`（is_worth_memorizing/add_conversation/prune_over_cap） |
 | **记忆权重与遗忘**（种子画像初始化、使用强化 +0.15、半衰期 14 天衰减、低权重遗忘） | P1 | `backend/memory.py`（score/reinforce/decay_and_forget） |
 | **JWT 鉴权 + 多租户隔离** | P1/S3 | `backend/auth.py` `backend/app.py` |
 | **可观测性**（OTel 语义 trace/span → JSONL） | P1/S3 | `backend/observability.py` |
@@ -64,7 +68,9 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | **智能选模 + 成本控制**（复杂度→模型，token/成本看板） | P1/S3 | `backend/routing_policy.py` |
 | **多 Agent 协作 A2A**（Agent Card + 委派） | P2/S4 | `backend/a2a.py` |
 | **生成式 UI A2UI**（声明式组件树） | P2/S4 | `backend/a2ui.py` + 前端渲染器 |
-| **RAG 知识库**（文档切分 + 智谱 embedding + Qdrant；本地/远端双知识源混合召回） | P2/S4 | `backend/rag.py` |
+| **RAG 知识库**（句级智能切分：中英句边界对齐 + PDF 断词修复 + 缩写保护；智谱 embedding + Qdrant；本地/远端双知识源混合召回） | P2/S4 | `backend/rag.py` |
+| **知识库管理页**（文件导入 md/txt/pdf、片段级增删改即重新向量化、智谱远端库绑定、检索试验场） | S4+ | `frontend/kb.html` |
+| **调试系统页**（长期记忆权重/使用详情、短期记忆时间线、会话上下文结构体预览） | S7 | `backend/debug.py` `frontend/debug.html` |
 | **代码沙箱**（AST 白名单 + 受限 builtins） | P2/S4 | `backend/sandbox.py` |
 | **语音输入 / 朗读**（Web Speech API） | P2/S5 | 前端 `index.html` |
 | **图片理解多模态**（glm-4v-flash） | P2/S5 | `backend/vision.py` |
@@ -87,7 +93,9 @@ cd /Users/apple/Desktop/gh_work/llm-work
 
 - `GET /api/health` — 健康检查与各 provider key 就绪状态
 - `GET /api/providers` — 模型列表
-- `GET /api/agents` / `GET /api/agent-cards` / `/.well-known/agent.json` — Agent 目录 / A2A 能力发现
+- `GET /api/agents` / `GET /api/agent-cards` / `/.well-known/agent.json` — Agent 目录 / A2A 能力发现（含自定义 Agent，实时生效）
+- `POST /api/agents` / `GET/PUT/DELETE /api/agents/{id}` — 自定义 Agent 注册（A2A Card 语义，热插拔，持久化重启不丢；内置 Agent 不可改删）
+- `GET/POST/DELETE /api/mcp-servers` / `POST /api/mcp-servers/{id}/test` — MCP 服务注册（stdio/http）与连通测试
 - `POST /api/login` / `GET /api/me` — JWT 登录与当前用户
 - `POST /api/chat` — SSE 事件流（body: `{message, threadId?, provider?, model?, runId?, autoModel?, image?}`；
   Header `Last-Event-ID` 断点续传；Bearer token 决定用户；响应头 `X-Run-Id`）
@@ -98,10 +106,14 @@ cd /Users/apple/Desktop/gh_work/llm-work
 - `GET /api/cost` — 成本看板（估算）
 - `POST /api/rag/ingest` / `POST /api/rag/search` / `GET /api/rag/stats` — RAG 知识库
 - `POST /api/kb/upload`（md/txt/pdf 文件导入）· `GET/PUT/DELETE /api/kb/chunks`（片段级 CRUD，编辑即重新向量化）· `GET /api/kb/documents` · `DELETE /api/kb/document` · `POST /api/kb/search`（检索试验场）· `GET /api/kb/remote` / `POST /api/kb/remote/bind`（智谱远端知识库绑定，rag_search 混合召回本地+远端）
-- `GET /api/events` — 主动消息推送 SSE（定时任务触发时推送）
+- `GET /api/debug/profile` / `GET /api/debug/memory` / `GET /api/debug/threads[/{tid}]` — 调试系统（用户档案/长期记忆权重详情/短期记忆与会话上下文结构体；仅登录用户，按用户隔离）
+- `GET /api/events` — 主动消息推送 SSE（定时任务推送 + 后台任务完成/失败 MQ 事件；支持 `?token=` 查询参数鉴权，供 EventSource 使用）
+- `GET /api/tasks[?status=]` / `POST /api/tasks/{id}/resume` / `POST /api/tasks/{id}/cancel` — 可恢复任务列表 / 手动继续 / 放弃
+- `GET/PUT /api/settings` — 用户设置（`resumeUnfinished`：重启后自动继续未完成任务，存 Redis）
 - `GET/POST /api/schedules` / `POST /api/schedules/{id}/toggle` / `DELETE /api/schedules/{id}` — 定时任务
 - `GET /api/plugins` / `POST /api/plugins/{id}/toggle` — 插件市场
-- `GET/POST /api/workflows` / `DELETE /api/workflows/{id}` / `POST /api/workflows/{id}/run` — 可视化编排
+- `GET/POST /api/workflows` / `DELETE /api/workflows/{id}` — 可视化编排
+- `POST /api/workflows/{wf_id}/run` — **异步执行**：立即返回 `{taskId, status:"running"}`，后台逐节点执行，完成/失败经 MQ（Redis Pub/Sub → /api/events）推送前端；进度与结果存任务记录，【📋 任务】面板可查
 - `POST /api/test-model` — 模型连通性自测
 
 ## 测试
@@ -111,7 +123,7 @@ cd backend
 ~/.local/bin/python3.11 -m pytest tests/ -q       # 31 passed（含真实 API 端到端）
 ```
 
-> **手动验收**：完整功能测试清单（S0–S5 共 40+ 项，含操作步骤、curl 命令与预期结果）见
+> **手动验收**：完整功能测试清单（S1–S10 共 94 项，含操作步骤、curl 命令与预期结果）见
 > [`docs/S0-S5测试清单.md`](docs/S0-S5测试清单.md)。
 
 ## 演示入口
@@ -119,7 +131,8 @@ cd backend
 - 前端右上角点击用户 chip 可登录，验证多租户隔离。**测试账号**：`alice` / `bob` / `carol` / `dave`（密码均为 `123456`）、`admin`（密码 `admin123`）。
 - **智能选模**：勾选 topbar 的"智能选模"，简单问题走 glm-4-flash、复杂问题走 deepseek-reasoner；点 💰 看成本。
 - **语音/图片**：composer 左侧 🎤 语音输入、🖼️ 上传图片走视觉模型；右侧 🔊 开启朗读。
-- **编排**：点 topbar 🧩 编排，添加节点排序、配置插件、保存并执行工作流。
+- **编排**：点 topbar 🧩 编排，添加节点排序、配置插件、保存并执行工作流；面板内还有"📚 我的私有知识库"快速入库区（完整管理页见 `frontend/kb.html`：文件导入/片段编辑/智谱远端库绑定）。
+- **调试系统**：打开 `frontend/debug.html`（或 Agent 后台【🔍 调试系统】），登录后查看长期记忆权重、短期记忆时间线与会话上下文结构体。
 - MCP 工具由后端以 stdio 自动拉起 `mcp_server/tools_server.py`（calculate/now/echo）。
 
 ## 目录
@@ -132,13 +145,13 @@ backend/
   debug.py               调试系统（长期记忆/短期记忆/会话上下文结构体，仅登录用户）
   orchestrator.py        编排核心（HITL / 委派 / RAG / A2UI / 多模态 / 插件注入）
   mcp_client.py + mcp_server/tools_server.py   MCP 真工具
-  memory.py              长期记忆（mem0 + 本地 Qdrant，数据 .mem0_data/）
+  memory.py              长期记忆（mem0 + 本地 Qdrant，数据 .mem0_data/；写入闸门/摘要抽取/异步写入/权重遗忘/容量上限）
   auth.py                JWT 鉴权
   observability.py       trace/span（数据 .traces/）
   resume.py              断点续传事件缓冲
   routing_policy.py      智能选模 + 成本估算（数据 .traces/costs.jsonl）
   sandbox.py             代码沙箱
-  rag.py                 RAG 知识库（数据 .rag_data/；文档/片段管理、文件解析、智谱远端库混合召回）
+  rag.py                 RAG 知识库（数据 .rag_data/；句级切分/文件解析/文档片段管理/智谱远端库混合召回）
   vision.py              图片理解（glm-4v-flash）
   scheduler.py           定时任务 + 主动推送总线
   plugins/ + plugins.py  插件市场（声明式 manifest）
@@ -172,9 +185,15 @@ docs/       开源调研、特性清单与选型建议
 - **第三方库降噪**：httpx/mem0/posthog/qdrant 等压到 WARNING，业务主日志不被 SDK 细节淹没。
 - **级别可调**：环境变量 `LOG_LEVEL=DEBUG` 覆盖默认 INFO。
 
-## 下一步可选增强
+## 未实现 / 规划中（明确标注，避免误解）
 
-真实联网搜索工具（替换 web_search 模拟）、Langfuse/OTLP 远程导出（trace 现落本地 JSONL）、
-resume 缓冲换 Redis Stream（现为内存）、接入真实 RAGFlow 知识库、语音 TTS 换云端高质量音色。
-详见 `docs/开源调研-特性清单与选型建议.md`。
-当前 trace / 成本 / 调度均为轻量自研实现，生产可无痛换成成熟服务。
+以下能力**当前未实现**，仅作为下一步方向（详细见 `docs/开源调研-特性清单与选型建议.md`）：
+
+- 真实联网搜索工具（现 `web_search` 为模拟返回）
+- Langfuse / OTLP 远程 trace 导出（现落本地 JSONL）
+- resume 断点续传缓冲换 Redis Stream（现为单机内存）
+- 会话（短期记忆）持久化——现为内存态，**重启即清空**；长期记忆已持久化不受影响
+- 内置 4 个 Agent 的可视化编辑/删除（现为代码内置，仅自定义 Agent 可视化管理；如需可加"覆盖配置"层）
+- Qdrant 换 Server 独立部署模式（现为 local 嵌入式，单进程文件锁，不可双实例同时跑）
+- 接入真实 RAGFlow 知识库、语音 TTS 换云端高质量音色
+- 当前 trace / 成本 / 调度均为轻量自研实现，生产可无痛换成成熟服务
