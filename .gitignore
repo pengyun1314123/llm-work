@@ -231,6 +231,10 @@ backend/.mem0_data/
 backend/.rag_data/
 backend/.traces/
 
+# 后训练数据采集底座（raw JSONL / 反馈 / 偏好对，本地私有）
+backend/.data/
+backend/.pytest_tmp*/
+
 # 运行日志（分级日志输出目录，按天滚动）
 backend/logs/
 

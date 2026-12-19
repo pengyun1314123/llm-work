@@ -78,6 +78,7 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | **定时任务 / 主动触达**（interval/daily + SSE 推送） | P2/S5 | `backend/scheduler.py` |
 | **插件市场**（声明式 manifest + 启停） | P2/S5 | `backend/plugins/` `backend/plugins.py` |
 | **可视化编排**（工作流 DAG + 拓扑执行） | P2/S5 | `backend/workflows.py` + 前端编排面板 |
+| **后训练数据采集底座 M1**（run 收尾全量 messages 落 raw JSONL，独立于 Redis TTL；消息级 👍/👎 反馈自动内嵌上下文；双答案对比采集组：按用户开关、两模型候选、仅主动点选落 DPO 偏好对；全部 best-effort 不影响聊天链路） | M1（自进化） | `backend/dataset.py` `backend/orchestrator.py`（capture hook）`frontend/index.html` |
 | 模型连通性自测 | — | `/api/test-model` |
 
 ## 内置 Agent
@@ -113,18 +114,21 @@ cd /Users/apple/Desktop/gh_work/llm-work
 - `GET /api/redisadmin/topics` — Topic 状态（只查 llmwork:notify:{uid}：生产者/消费者代码登记、MQ 模式（stream/pubsub/bus + 服务端版本与 Streams 最低版本 5.0）、stream 模式下 XLEN/pending/消费者/真实历史 XRANGE、桥接与 PushBus 统计）
 - `GET /api/events` — 主动消息推送 SSE（定时任务推送 + 后台任务完成/失败 MQ 事件；支持 `?token=` 查询参数鉴权，供 EventSource 使用）
 - `GET /api/tasks[?status=]` / `POST /api/tasks/{id}/resume` / `POST /api/tasks/{id}/cancel` — 可恢复任务列表 / 手动继续 / 放弃
-- `GET/PUT /api/settings` — 用户设置（`resumeUnfinished`：重启后自动继续未完成任务，存 Redis）
+- `GET/PUT /api/settings` — 用户设置（`resumeUnfinished`：重启后自动继续未完成任务；`compareGroup`：双答案对比采集组开关，存 Redis）
 - `GET/POST /api/schedules` / `POST /api/schedules/{id}/toggle` / `DELETE /api/schedules/{id}` — 定时任务
 - `GET /api/plugins` / `POST /api/plugins/{id}/toggle` — 插件市场
 - `GET/POST /api/workflows` / `DELETE /api/workflows/{id}` — 可视化编排
 - `POST /api/workflows/{wf_id}/run` — **异步执行**：立即返回 `{taskId, status:"running"}`，后台逐节点执行，完成/失败经 MQ（Redis Pub/Sub → /api/events）推送前端；进度与结果存任务记录，【📋 任务】面板可查
 - `POST /api/test-model` — 模型连通性自测
+- `POST /api/feedback` — 消息级 👍/👎 反馈（body: `{runId, rating:"up"|"down", threadId?, comment?}`；自动回查内嵌该 run 完整 messages 落 `.data/feedback.jsonl`）
+- `POST /api/compare` — 双答案对比采集：两个不同模型各生成一个候选（纯文本单轮，不带工具），返回 `{runId, candidates:[{id:"A|B",provider,model,text,error}]}`
+- `POST /api/compare/choose` — 用户主动点选（body: `{runId, candidateId:"A"|"B"}`）：chosen/rejected 偏好对落 `.data/dpo_pairs.jsonl`，chosen 写入会话历史；未点选的对比不产生数据
 
 ## 测试
 
 ```bash
 cd backend
-~/.local/bin/python3.11 -m pytest tests/ -q       # 41 passed（含真实 API 端到端）
+~/.local/bin/python3.11 -m pytest tests/ -q       # 49 个测试（8 个 dataset 采集测试离线运行；含真实 API 端到端）
 ```
 
 > **手动验收**：完整功能测试清单（S1–S12 共 124 项，含操作步骤、curl 命令与预期结果）见
@@ -138,6 +142,7 @@ cd backend
 - **编排**：点 topbar 🧩 编排，添加节点排序、配置插件、保存并执行工作流；面板内还有"📚 我的私有知识库"快速入库区（完整管理页见 `frontend/kb.html`：文件导入/片段编辑/智谱远端库绑定）。
 - **调试系统**：打开 `frontend/debug.html`（或 Agent 后台【🔍 调试系统】），登录后查看长期记忆权重、短期记忆时间线与会话上下文结构体。
 - **Redis 管理**：打开 `frontend/redis.html`（仅 admin，admin123），可查看/编辑/删除 llmwork:* 数据、手动改 TTL，并观察 Topic（llmwork:notify:*）的生产者/消费者与最近消息；跑一个工作流后回来刷新，最近消息日志就会出现 MQ 事件。
+- **后训练采集（M1）**：每条助手回复下方有 👍/👎 反馈条（点选即记录，与该轮完整上下文关联）；📋 任务面板设置区可开启「双答案对比采集」，开启后发送消息会生成两个模型的候选回答，点选更佳者即落一条 DPO 偏好对（仅主动点选才记录）。
 - MCP 工具由后端以 stdio 自动拉起 `mcp_server/tools_server.py`（calculate/now/echo）。
 
 ## 目录
@@ -162,17 +167,18 @@ backend/
   scheduler.py           定时任务 + 主动推送总线
   plugins/ + plugins.py  插件市场（声明式 manifest）
   workflows.py           可视化编排（工作流 DAG）
+  dataset.py             后训练数据采集底座（raw JSONL / 反馈内嵌上下文 / DPO 偏好对，数据 .data/）
   store.py               统一存储层（Redis 优先 + 内存降级：会话/run 缓冲/任务/设置；MQ 三级 stream≥5.0/pubsub/bus）
   tasks.py               可恢复任务注册表（状态机 + 启动恢复 + 手动继续/放弃）
   a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
-  tests/                 41 个测试
+  tests/                 49 个测试
 frontend/   对话页（index.html）+ Agent 后台（agents.html）+ 调试系统（debug.html）+ 知识库管理（kb.html）+ Redis 管理（redis.html）+ 验证规划（README.md）
 docs/       开源调研、特性清单与选型建议
 ```
 
 ## 运行时数据（均已 gitignore）
 
-`backend/.mem0_data/`（记忆）、`.rag_data/`（向量库）、`.traces/`（trace/成本/调度/插件/工作流状态）、`backend/logs/`（分级日志）。
+`backend/.mem0_data/`（记忆）、`.rag_data/`（向量库）、`.traces/`（trace/成本/调度/插件/工作流状态）、`.data/`（后训练采集：raw JSONL/反馈/偏好对）、`backend/logs/`（分级日志）。
 临时文件与 `.workbuddy/`（工作记忆）也已排除，不会进 git。
 
 ## 日志（参考业内惯例）
@@ -221,6 +227,7 @@ docs/       开源调研、特性清单与选型建议
 以下能力**当前未实现**，仅作为下一步方向（详细见 `docs/开源调研-特性清单与选型建议.md`）：
 
 - 真实联网搜索工具（现 `web_search` 为模拟返回）
+- **后训练数据与模型自进化**（M1 采集底座**已实现**：capture hook + raw JSONL + 👍/👎 反馈 + 双答案对比采集组；**未实现**：M2 治理层——PII 脱敏/去重/LLM-as-judge 复核/导出 API 与管理页，M3 智谱 Finetune API 对接与评测门禁，M4 DPO 灰度上线。方案与状态详见 [`docs/后训练数据与模型自进化方案.md`](docs/后训练数据与模型自进化方案.md)）
 - Langfuse / OTLP 远程 trace 导出（现落本地 JSONL）
 - 任务队列换 Celery / 独立 broker（**MQ 通知已升级为 Redis Streams 消费组**，持久化/积压可查/ack 重投；但后台执行本身仍是进程内 asyncio，多 worker 水平扩展需换真任务队列）
 - 换独立 RabbitMQ（当前 Streams 已满足"提示型通知"场景；确有跨服务强可靠消息（计费/邮件/回调）再引入，`store.notify()` 单入口 + 桥接单出口已预留切换缝隙，前端零改动）

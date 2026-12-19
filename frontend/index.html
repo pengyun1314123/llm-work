@@ -44,6 +44,15 @@
   .bubble{padding:10px 14px;border-radius:10px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
   .msg.user .bubble{background:var(--user)}
   .msg.assistant .bubble{background:var(--panel2);white-space:normal}
+  /* 反馈条（👍/👎，后训练数据采集）与双答案对比卡 */
+  .fbbar{display:flex;gap:6px;margin-top:6px}
+  .fbbar button{background:none;border:1px solid var(--border);border-radius:6px;font-size:12px;padding:2px 8px;cursor:pointer;color:var(--muted)}
+  .fbbar button:hover{color:var(--text);border-color:var(--muted)}
+  .fbbar button.on{border-color:var(--accent);color:var(--accent)}
+  .cmp-card{border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-top:8px;background:var(--panel2)}
+  .cmp-card.picked{border-color:var(--accent)}
+  .cmp-card.dim{opacity:.45}
+  .cmp-tag{font-size:11px;color:var(--muted);margin-bottom:6px}
   /* markdown 渲染样式 */
   .md{line-height:1.7;word-break:break-word}
   .md p{margin:0 0 8px}
@@ -240,6 +249,10 @@
       <input type="checkbox" id="resumeUnfinishedChk" onchange="saveResumeSetting()">
       服务重启后自动继续我的未完成任务（存 Redis，跨重启生效）
     </label>
+    <label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:10px;cursor:pointer">
+      <input type="checkbox" id="compareGroupChk" onchange="saveCompareSetting()">
+      双答案对比采集（发送后生成两个模型的回答，由你点选更佳者；仅主动点选会记录为偏好对数据）
+    </label>
     <div id="taskList" style="max-height:340px;overflow-y:auto"></div>
     <div class="row" style="margin-top:10px">
       <button class="ghost" onclick="closeTaskModal()">关闭</button>
@@ -336,7 +349,11 @@ async function loadTasks(){
     }
     // 设置回显
     const s=await (await fetch(API+"/api/settings",{headers:authHeaders()})).json();
-    if(!s.error) document.getElementById("resumeUnfinishedChk").checked=!!s.resumeUnfinished;
+    if(!s.error){
+      document.getElementById("resumeUnfinishedChk").checked=!!s.resumeUnfinished;
+      document.getElementById("compareGroupChk").checked=!!s.compareGroup;
+      compareGroupOn=!!s.compareGroup;
+    }
   }catch(e){ box.innerHTML='<div style="color:#c0392b;font-size:13px">加载失败：'+e.message+"</div>"; }
 }
 async function resumeTask(id){
@@ -353,6 +370,14 @@ async function saveResumeSetting(){
   const v=document.getElementById("resumeUnfinishedChk").checked;
   await fetch(API+"/api/settings",{method:"PUT",headers:{...authHeaders(),"Content-Type":"application/json"},body:JSON.stringify({resumeUnfinished:v})});
   toast(v?"已开启：重启后自动继续未完成任务":"已关闭：重启后任务待手动继续","#2980b9");
+}
+// ===== 双答案对比采集（后训练偏好对，只记主动点选）=====
+let compareGroupOn=false;
+async function saveCompareSetting(){
+  const v=document.getElementById("compareGroupChk").checked;
+  compareGroupOn=v;
+  await fetch(API+"/api/settings",{method:"PUT",headers:{...authHeaders(),"Content-Type":"application/json"},body:JSON.stringify({resumeUnfinished:document.getElementById("resumeUnfinishedChk").checked,compareGroup:v})});
+  toast(v?"已开启：发送消息将生成两个候选回答供你点选":"已关闭：恢复正常单回答模式","#8e44ad");
 }
 async function refreshUser(){
   if(!token)return;
@@ -674,6 +699,30 @@ function handleEvent(e){
   else if(t==="RUN_ERROR"){
     if(currentAssistantEl){ const p=el("p","err-line","⚠️ 错误："+e.message); currentAssistantEl.mdEl.appendChild(p); }
   }
+  else if(t==="RUN_FINISHED"){
+    attachFeedbackBar();
+  }
+}
+
+// ===== 消息级 👍/👎 反馈（后训练数据采集，runId 关联完整上下文）=====
+function attachFeedbackBar(){
+  if(!currentAssistantEl||!currentRunId)return;
+  const w=currentAssistantEl.bubble.parentElement||currentAssistantEl.bubble;
+  if(w.querySelector(".fbbar"))return;  // 防重复挂载
+  const bar=el("div","fbbar");
+  const up=el("button",null,"👍 好"); const down=el("button",null,"👎 不好");
+  const tip=el("span",null,""); tip.style.cssText="font-size:11px;color:var(--muted);align-self:center";
+  const send=(rating,btn,other)=>{
+    fetch(API+"/api/feedback",{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},
+      body:JSON.stringify({runId:currentRunId,rating,threadId:currentThread||""})})
+    .then(r=>r.json()).then(j=>{
+      if(j.ok){ btn.classList.add("on"); other.disabled=true; tip.textContent="已记录，谢谢反馈"; }
+      else tip.textContent="记录失败";
+    }).catch(()=>{ tip.textContent="记录失败"; });
+  };
+  up.onclick=()=>send("up",up,down); down.onclick=()=>send("down",down,up);
+  bar.appendChild(up); bar.appendChild(down); bar.appendChild(tip);
+  w.appendChild(bar); scrollBottom();
 }
 
 function renderComponent(c){
@@ -723,10 +772,61 @@ function showConfirm(v){
 }
 function removeConfirm(id){ const b=document.getElementById("confirm-"+id); if(b)b.remove(); }
 
+// ===== 双答案对比采集：双候选渲染 + 主动点选（仅点选产生偏好对数据）=====
+async function compareSend(text){
+  busy=true; document.getElementById("sendBtn").disabled=true;
+  if(!currentThread){ currentThread="thread-"+Math.random().toString(16).slice(2,10); loadThreads(); }
+  addUserMsg(text);
+  const w=el("div","msg assistant"); w.appendChild(el("div","avatar","◈"));
+  const body=el("div"); const meta=el("div","meta","双答案对比 · 两个模型生成中…");
+  const wrap=el("div");
+  body.appendChild(meta); body.appendChild(wrap); w.appendChild(body);
+  document.getElementById("messages").appendChild(w); scrollBottom();
+  const reset=()=>{ busy=false; document.getElementById("sendBtn").disabled=false; document.getElementById("input").focus(); };
+  try{
+    const j=await (await fetch(API+"/api/compare",{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},body:JSON.stringify({message:text,threadId:currentThread||""})})).json();
+    if(j.error){ meta.textContent="对比失败："+j.error; reset(); return; }
+    meta.textContent="双答案对比 · 请点选更佳的回答（仅主动点选会记录为偏好数据）";
+    const cards={}, btns={};
+    const pick=(cid)=>{
+      fetch(API+"/api/compare/choose",{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},
+        body:JSON.stringify({runId:j.runId,candidateId:cid,threadId:currentThread||""})})
+      .then(r=>r.json()).then(rj=>{
+        if(rj.ok){
+          Object.entries(cards).forEach(([id,card])=>{
+            if(id===cid){card.classList.add("picked");} else {card.classList.add("dim");}
+            btns[id].disabled=true;
+          });
+          btns[cid].classList.add("on"); btns[cid].textContent="✓ 已选为更佳";
+          toast("已记录偏好对（chosen="+rj.chosenModel+"）","#8e44ad");
+        }else{ toast("点选失败："+(rj.detail||""),"#c0392b"); }
+      }).catch(()=>toast("点选请求失败","#c0392b"));
+    };
+    j.candidates.forEach(c=>{
+      const card=el("div","cmp-card");
+      card.appendChild(el("div","cmp-tag",`候选 ${c.id} · ${c.model}${c.error?" · 生成失败":""}`));
+      if(c.error){ card.appendChild(el("div",null,"⚠️ "+c.error)); }
+      else{
+        const mdEl=el("div","md"); mdEl.innerHTML=renderMD(c.text); card.appendChild(mdEl);
+        const btn=el("button","ghost","✓ 选为更佳");
+        btn.style.cssText="margin-top:6px;cursor:pointer";
+        btn.onclick=()=>pick(c.id);
+        btns[c.id]=btn; card.appendChild(btn);
+      }
+      cards[c.id]=card; wrap.appendChild(card);
+    });
+    scrollBottom();
+  }catch(e){
+    meta.textContent="对比失败："+e.message+"（请确认已运行 ./start.sh）";
+  }finally{ reset(); }
+}
+
 async function send(){
   if(busy)return;
   const input=document.getElementById("input"), text=input.value.trim();
   if(!text)return;
+  // 双答案对比采集组：走 /api/compare 双候选点选流程（不与图片/指定 Agent 混用）
+  if(compareGroupOn&&!forcedAgentId&&!pendingImage){ input.value=""; await compareSend(text); return; }
   // 匿名提醒：知识库与长期记忆按账号隔离，未登录时它们都不可用
   if(!token && !send._anonHintShown){
     send._anonHintShown=true;

@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from config import PROVIDERS, agent_catalog
+from config import PROVIDERS, AGENTS, agent_catalog
 from events import SSEEncoder, run_error
 from logging_setup import setup_logging, get_logger, access_logger, new_request_id, set_request_id, reset_request_id
 
@@ -41,6 +41,7 @@ import rag
 import scheduler
 import plugins
 import workflows
+import dataset
 import asyncio
 from tools import TOOL_DEFS
 from debug import router as debug_router, init_debug
@@ -1136,6 +1137,7 @@ async def cancel_task(run_id: str, user: User = Depends(current_user)):
 
 class SettingsRequest(BaseModel):
     resumeUnfinished: bool = False
+    compareGroup: bool | None = None  # 双答案对比采集组开关（None = 不修改）
 
 
 @app.get("/api/settings")
@@ -1145,17 +1147,24 @@ async def get_settings(user: User = Depends(current_user)):
     return {
         "backend": store.backend,
         "resumeUnfinished": bool(store.get_setting(user.id, "resumeUnfinished", False)),
+        "compareGroup": bool(store.get_setting(user.id, "compareGroup", False)),
         "serverAutoResume": os.environ.get("AUTO_RESUME_TASKS", "0") in ("1", "true"),
     }
 
 
 @app.put("/api/settings")
 async def put_settings(req: SettingsRequest, user: User = Depends(current_user)):
-    """页面选项：是否在服务启动后自动继续该用户未完成的任务（存 Redis，跨重启生效）。"""
+    """页面选项（存 Redis，跨重启生效）：重启自动继续任务 / 双答案对比采集组开关。"""
     if user.id == "anonymous":
         raise HTTPException(401, "设置需要登录后使用")
     store.set_setting(user.id, "resumeUnfinished", req.resumeUnfinished)
-    return {"ok": True, "resumeUnfinished": req.resumeUnfinished, "backend": store.backend}
+    if req.compareGroup is not None:
+        store.set_setting(user.id, "compareGroup", req.compareGroup)
+    return {
+        "ok": True, "resumeUnfinished": req.resumeUnfinished,
+        "compareGroup": bool(store.get_setting(user.id, "compareGroup", False)),
+        "backend": store.backend,
+    }
 
 
 @app.get("/api/schedules")
@@ -1285,6 +1294,132 @@ async def workflow_run(wf_id: str, user: User = Depends(current_user)):
 async def confirm(req: ConfirmRequest):
     submit_confirmation(req.runId, req.toolCallId, req.approved)
     return {"ok": True}
+
+
+# ================= 后训练数据采集（M1，方案见 docs/后训练数据与模型自进化方案.md）=================
+
+class FeedbackRequest(BaseModel):
+    runId: str
+    rating: str  # "up" | "down"
+    threadId: str = ""
+    comment: str = ""
+
+
+@app.post("/api/feedback")
+async def feedback(req: FeedbackRequest, user: User = Depends(current_user)):
+    """前端 👍/👎 反馈：落盘并自动内嵌该 run 的完整 messages（供 M2 构造偏好对）。"""
+    ok = dataset.record_feedback(
+        run_id=req.runId, user_id=user.id, thread_id=req.threadId,
+        rating=req.rating, comment=req.comment,
+    )
+    if not ok:
+        raise HTTPException(400, "反馈落盘失败（rating 非法或写入异常）")
+    return {"ok": True}
+
+
+class CompareRequest(BaseModel):
+    message: str
+    threadId: str = ""
+
+
+class CompareChooseRequest(BaseModel):
+    runId: str
+    candidateId: str  # "A" | "B"
+    threadId: str = ""
+
+
+# 对比采集运行中的 pending 状态（进程内；跨重启未点选的对比自然作废，符合"只记主动点选"）
+_compare_runs: dict[str, dict] = {}
+
+# 对比采集候选池：优先跨厂商组合（deepseek + zhipu，区分度大）；某厂商 key 缺失时取可用者
+_COMPARE_MODEL_POOL = [
+    ("deepseek", "deepseek-chat"),
+    ("zhipu", "glm-4-flash"),
+    ("zhipu", "glm-4-plus"),
+]
+
+
+def _pick_compare_pair() -> list[tuple[str, str]]:
+    ready = [(p, m) for p, m in _COMPARE_MODEL_POOL if provider_ready(PROVIDERS[p])]
+    if len(ready) < 2:
+        return ready
+    cross = [t for t in ready if t[0] == "deepseek"][:1] + [t for t in ready if t[0] == "zhipu"][:1]
+    return cross if len(cross) == 2 else ready[:2]
+
+
+@app.post("/api/compare")
+async def compare(req: CompareRequest, user: User = Depends(current_user)):
+    """双答案对比采集：一次生成两个候选答案（不同模型），等用户主动点选。
+
+    纯文本对比（不带工具/沙箱/RAG），保持两候选条件一致；单轮对话（含少量历史上下文）。
+    """
+    pair = _pick_compare_pair()
+    if len(pair) < 2:
+        raise HTTPException(400, "对比采集需要两个可用模型（请配置 DEEPSEEKAPIKEY 与 ZAPIKEY）")
+
+    thread_id = scoped_thread_id(user.id, req.threadId or "default")
+    thread = _threads.setdefault(thread_id, Thread(id=thread_id))
+    history = list(thread.messages)[-6:]
+    messages = [{"role": "system", "content": AGENTS["general"].system_prompt}]
+    for h in history:
+        messages.append({"role": h["role"], "content": str(h.get("content", ""))})
+    messages.append({"role": "user", "content": req.message})
+
+    async def _gen(p, m):
+        try:
+            msg = await chat_once(p, messages, m, timeout=60.0)
+            return {"text": str(msg.get("content", "") or ""), "error": ""}
+        except GatewayError as e:
+            return {"text": "", "error": str(e)[:200]}
+
+    results = await asyncio.gather(_gen(pair[0][0], pair[0][1]), _gen(pair[1][0], pair[1][1]))
+    candidates = [
+        {"id": cid, "provider": p, "model": m, "text": r["text"], "error": r["error"]}
+        for cid, (p, m), r in zip(("A", "B"), pair, results)
+    ]
+    if all(c["error"] for c in candidates):
+        raise HTTPException(502, f"两个模型均调用失败：{candidates[0]['error']} / {candidates[1]['error']}")
+
+    run_id = "cmp-" + uuid.uuid4().hex[:12]
+    _compare_runs[run_id] = {
+        "user_id": user.id, "thread_id": thread_id, "raw_thread": req.threadId or "default",
+        "message": req.message, "candidates": candidates, "ts": time.time(),
+    }
+    dataset.record_compare_run(
+        run_id=run_id, user_id=user.id, thread_id=thread_id,
+        message=req.message, history=history,
+        candidates=[{k: c[k] for k in ("id", "provider", "model", "error")} for c in candidates],
+    )
+    log.info("对比采集生成完成 runId=%s user=%s models=%s", run_id, user.id, [c["model"] for c in candidates])
+    return {"runId": run_id, "threadId": req.threadId, "candidates": candidates}
+
+
+@app.post("/api/compare/choose")
+async def compare_choose(req: CompareChooseRequest, user: User = Depends(current_user)):
+    """用户主动点选：chosen/rejected 偏好对落盘，chosen 写入会话历史。"""
+    run = _compare_runs.get(req.runId)
+    if not run:
+        raise HTTPException(404, "对比不存在或已过期（只记主动点选，未点选的对比不产生数据）")
+    if run["user_id"] != user.id:
+        raise HTTPException(403, "对比属于其他用户")
+    chosen = next((c for c in run["candidates"] if c["id"] == req.candidateId), None)
+    if not chosen or chosen["error"]:
+        raise HTTPException(400, "候选不存在或生成失败，不可选")
+    rejected = next(c for c in run["candidates"] if c["id"] != req.candidateId)
+
+    dataset.record_pair_choice(
+        run_id=req.runId, user_id=user.id, thread_id=run["thread_id"], message=run["message"],
+        chosen={"id": chosen["id"], "provider": chosen["provider"], "model": chosen["model"], "text": chosen["text"]},
+        rejected={"id": rejected["id"], "provider": rejected["provider"], "model": rejected["model"], "text": rejected["text"]},
+    )
+
+    # chosen 进入会话历史（前端本地已渲染双候选卡片，点选后自行收尾）
+    thread = _threads.setdefault(run["thread_id"], Thread(id=run["thread_id"]))
+    thread.messages.append({"role": "user", "content": run["message"]})
+    thread.messages.append({"role": "assistant", "content": chosen["text"]})
+    _threads.persist(run["thread_id"])
+    _compare_runs.pop(req.runId, None)
+    return {"ok": True, "chosen": chosen["id"], "chosenModel": chosen["model"]}
 
 
 @app.post("/api/test-model")

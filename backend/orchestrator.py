@@ -11,7 +11,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 
-from config import AGENTS
+from config import AGENTS, PROVIDERS
 from events import (
     Event, custom, run_error, run_finished, run_started, state_snapshot,
     text_content, text_end, text_start, tool_args, tool_end, tool_result, tool_start,
@@ -29,6 +29,7 @@ from rag import rag_search_tool_def, list_titles as rag_list_titles, bound_kb_id
 from rag import search_hybrid as rag_search_hybrid
 from vision import describe_stream
 from plugins import enabled_prompt_addons
+import dataset as dataset_collector
 
 log = get_logger(__name__)  # orchestrator
 
@@ -330,6 +331,12 @@ async def run_agent(
         except GatewayError as e:
             log.error("LLM 调用失败 runId=%s agent=%s provider=%s model=%s: %s", run_id, agent.id, use_provider, use_model or "default", e)
             finish_trace(status="ERROR", agent_id=agent.id, user_id_val=user_id)
+            # 数据采集（错误轮次落盘供 M2 剔除；best-effort 不影响主链路）
+            dataset_collector.capture_run(
+                run_id=run_id, user_id=user_id, thread_id=thread_id, agent_id=agent.id,
+                provider=use_provider, model=use_model or PROVIDERS[use_provider].default_model, status="ERROR",
+                messages=messages, intent=intent, auto_model=auto_model, rounds=_round + 1,
+            )
             yield run_error(thread_id, run_id, str(e))
             yield run_finished(thread_id, run_id)
             await _close_bridges(bridges)
@@ -355,6 +362,15 @@ async def run_agent(
             cost_rec.update({"run_id": run_id, "agent": agent.id, "user_id": user_id, "thread_id": thread_id})
             record_cost(cost_rec)
             yield custom("cost", cost_rec)
+
+            # 数据采集（M1）：全量 messages + 最终回复落盘（OpenAI 原生格式，含 tool_calls 历史）
+            dataset_collector.capture_run(
+                run_id=run_id, user_id=user_id, thread_id=thread_id, agent_id=agent.id,
+                provider=use_provider, model=use_model or PROVIDERS[use_provider].default_model, status="OK",
+                messages=messages + [{"role": "assistant", "content": assistant_text}],
+                intent=intent, auto_model=auto_model, rounds=_round + 1,
+                duration_ms=round((time.time() - tracer.trace_start) * 1000, 1),
+            )
 
             finish_trace(agent_id=agent.id, user_id_val=user_id)
             log.info("Agent 编排完成 runId=%s agent=%s provider=%s model=%s 回复长度=%d 轮次=%d", run_id, agent.id, use_provider, use_model or "default", len(assistant_text), _round + 1)
@@ -484,6 +500,11 @@ async def run_agent(
         for call_id, result in results_for_next_round:
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
 
+    dataset_collector.capture_run(
+        run_id=run_id, user_id=user_id, thread_id=thread_id, agent_id=agent.id,
+        provider=use_provider, model=use_model or PROVIDERS[use_provider].default_model, status="MAX_ROUNDS",
+        messages=messages, intent=intent, auto_model=auto_model, rounds=max_rounds,
+    )
     finish_trace(status="MAX_ROUNDS", agent_id=agent.id, user_id_val=user_id)
     log.warning("Agent 达到最大轮次 %d runId=%s agent=%s", max_rounds, run_id, agent.id)
     yield run_error(thread_id, run_id, "Agent 执行超过最大轮次")
