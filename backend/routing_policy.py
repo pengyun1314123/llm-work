@@ -103,8 +103,8 @@ def record_cost(record: dict):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def cost_summary(limit: int = 1000) -> dict:
-    """汇总成本看板数据。"""
+def cost_summary(limit: int = 1000, user_id: str | None = None) -> dict:
+    """汇总成本看板数据；user_id 传入时只统计该用户的记录（调试页用）。"""
     if not _COST_FILE.exists():
         return {"total_cny": 0.0, "calls": 0, "by_model": {}, "estimated": True}
     records = []
@@ -113,6 +113,8 @@ def cost_summary(limit: int = 1000) -> dict:
             records.append(json.loads(line))
         except json.JSONDecodeError:
             continue
+    if user_id:
+        records = [r for r in records if r.get("user_id") == user_id]
     by_model: dict[str, dict] = {}
     total = 0.0
     for r in records:

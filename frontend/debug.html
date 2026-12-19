@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>调试系统 · 全能助理</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --text:#e6edf3; --muted:#8b949e;
+    --border:#30363d; --accent:#5b8cff; --accent2:#8b5cf6; --ok:#3fb950; --bad:#f85149; --warn:#d29922;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;height:100vh;display:flex;flex-direction:column}
+  .topbar{height:52px;border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 20px;gap:12px;flex-shrink:0}
+  .topbar h1{font-size:14px;font-weight:500}
+  .topbar .sub{font-size:11px;color:var(--muted)}
+  .topbar .actions{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .chip{font-size:11px;padding:3px 9px;border-radius:12px;background:var(--panel2);color:var(--muted);border:1px solid var(--border)}
+  .chip.ok{color:var(--ok)} .chip.bad{color:var(--bad)}
+  button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 12px;font-size:12px;font-family:inherit;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;color:#fff}
+  .wrap{flex:1;overflow-y:auto;padding:20px 32px}
+  .section-title{font-size:13px;color:var(--muted);margin:8px 0 12px;display:flex;align-items:center;gap:10px}
+  /* 登录门 */
+  .gate{max-width:420px;margin:60px auto;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:26px;display:flex;flex-direction:column;gap:12px}
+  .gate h2{font-size:15px}
+  .gate p{font-size:12px;color:var(--muted);line-height:1.7}
+  .gate input{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13px;outline:none;width:100%}
+  .gate input:focus{border-color:var(--accent)}
+  .gate .err{color:var(--bad);font-size:12px;min-height:15px}
+  .gate .accounts{font-size:11px;color:var(--muted);font-family:ui-monospace,Menlo,monospace}
+  /* 概览卡片 */
+  .stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;max-width:1200px}
+  .stat{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px}
+  .stat .k{font-size:11px;color:var(--muted)}
+  .stat .v{font-size:20px;font-weight:600;margin-top:4px}
+  .stat .v small{font-size:11px;color:var(--muted);font-weight:400}
+  /* 双栏：长期记忆 + 会话 */
+  .cols{display:flex;gap:16px;max-width:1200px;align-items:flex-start}
+  .col{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+  .col-l{flex:0 0 300px} .col-r{flex:1}
+  .col-head{padding:10px 14px;border-bottom:1px solid var(--border);font-size:12.5px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
+  .col-head .cnt{font-size:11px;color:var(--muted);font-weight:400}
+  .thread-item{padding:10px 14px;border-bottom:1px solid var(--border);cursor:pointer;font-size:12.5px}
+  .thread-item:hover{background:var(--panel2)}
+  .thread-item.active{background:var(--panel2);border-left:2px solid var(--accent)}
+  .thread-item .tid{font-family:ui-monospace,Menlo,monospace;font-size:11.5px}
+  .thread-item .meta{font-size:10.5px;color:var(--muted);margin-top:3px}
+  .empty{color:var(--muted);font-size:12.5px;padding:26px;text-align:center;line-height:1.8}
+  /* 记忆条目 */
+  .fact{padding:9px 14px;border-bottom:1px solid var(--border);font-size:12.5px;line-height:1.6;display:flex;gap:8px}
+  .fact .idx{color:var(--accent2);font-family:ui-monospace,Menlo,monospace;flex-shrink:0}
+  /* 消息时间线 */
+  .msg{padding:9px 14px;border-bottom:1px solid var(--border);font-size:12.5px;line-height:1.7}
+  .msg .role{font-size:10px;padding:1px 7px;border-radius:9px;margin-right:8px;font-weight:600}
+  .role.user{background:#1f6feb33;color:#79b8ff}
+  .role.assistant{background:#28a74533;color:#7ee787}
+  .role.system{background:#d2992233;color:var(--warn)}
+  .msg .content{white-space:pre-wrap;word-break:break-word;color:var(--text)}
+  /* JSON 结构体 */
+  pre.json{background:#0a0e14;border:1px solid var(--border);border-radius:10px;padding:14px;font-size:11.5px;line-height:1.65;font-family:ui-monospace,Menlo,monospace;overflow:auto;max-height:460px;color:#c9d1d9}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+  select{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;outline:none}
+  .hint{font-size:11px;color:var(--muted);margin-top:18px;line-height:1.8;max-width:1200px}
+  .tag{font-size:10px;padding:2px 8px;border-radius:10px;border:1px solid var(--border);color:var(--muted);background:var(--panel2)}
+  .tag.on{color:var(--ok);border-color:rgba(63,185,80,.4)}
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>🔍 调试系统</h1>
+    <span class="sub">长期记忆 · 短期记忆 · 会话上下文结构体（仅登录用户可见）</span>
+    <div class="actions">
+      <span class="chip" id="userChip">👤 --</span>
+      <button onclick="loadAll()">🔄 刷新</button>
+      <button onclick="location.href='agents.html'">⚙️ Agent 后台</button>
+      <button class="primary" onclick="location.href='index.html'">💬 回到对话页</button>
+    </div>
+  </div>
+
+  <!-- 登录门 -->
+  <div class="gate" id="gate" style="display:none">
+    <h2>🔐 调试系统需要登录</h2>
+    <p>调试页展示用户的长期记忆、短期记忆与会话上下文结构体，属于敏感数据，匿名不可访问。
+       登录后只能看到<b>自己</b>的记忆与会话（多租户隔离）。</p>
+    <input id="gateUser" placeholder="用户名" value="alice">
+    <input id="gatePass" placeholder="密码" type="password" value="123456">
+    <div class="err" id="gateErr"></div>
+    <button class="primary" onclick="gateLogin()">登录</button>
+    <div class="accounts">测试账号：alice / bob / carol / dave（密码 123456）、admin（admin123）</div>
+  </div>
+
+  <div class="wrap" id="main" style="display:none">
+    <div class="section-title">① 用户档案总览</div>
+    <div class="stats" id="stats"></div>
+
+    <hr style="border:none;border-top:1px solid var(--border);margin:22px 0;max-width:1200px">
+
+    <div class="cols">
+      <div class="col col-l">
+        <div class="col-head">🧠 长期记忆 <span class="cnt" id="factCnt">--</span></div>
+        <div style="padding:8px 14px;border-bottom:1px solid var(--border)"><span class="tag" id="policyTag">遗忘策略：--</span></div>
+        <div id="facts" style="max-height:520px;overflow-y:auto"></div>
+      </div>
+      <div class="col col-r">
+        <div class="col-head">💬 会话（短期记忆容器）<span class="cnt" id="threadCnt">--</span></div>
+        <div id="threads" style="max-height:520px;overflow-y:auto"></div>
+      </div>
+    </div>
+
+    <div id="detailBox" style="max-width:1200px;display:none">
+      <hr style="border:none;border-top:1px solid var(--border);margin:22px 0">
+      <div class="section-title" id="detailTitle">② 会话详情</div>
+
+      <div class="section-title">短期记忆（会话消息时间线）</div>
+      <div class="col" style="max-height:400px;overflow-y:auto" id="msgs"></div>
+
+      <div class="section-title" style="margin-top:20px">会话上下文结构体（下次调用模型实际构造的 messages）</div>
+      <div class="toolbar">
+        <span style="font-size:11.5px;color:var(--muted)">按 Agent 预览：</span>
+        <select id="agentSel" onchange="loadDetail()"></select>
+        <span class="tag" id="ctxTag"></span>
+      </div>
+      <pre class="json" id="ctxJson"></pre>
+    </div>
+
+    <div class="hint">
+      说明：<b>长期记忆</b>由 mem0 自动抽取（每轮对话后写入"用户说…助理回应…"的摘要），跨会话持久，存于 .mem0_data；
+      <b>短期记忆</b>是当前会话的消息列表（内存态，后端重启清空）；<b>上下文结构体</b>复刻编排器逻辑——
+      system prompt（含插件增量与记忆注入）+ 最近 12 条历史窗口，可切换 Agent 对比不同人设下的实际上下文。
+      数据均按登录用户隔离，任何人看不到别人的记忆与会话。
+    </div>
+  </div>
+
+<script>
+const API = "http://127.0.0.1:8000";
+let token = localStorage.getItem("llmwork_token") || "";
+let agents = [];
+let curThread = null;
+const qs = new URLSearchParams(location.search);
+
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function fmtTs(t){ return t? new Date(t*1000).toLocaleString("zh-CN") : "-"; }
+
+async function jget(url){
+  const r = await fetch(API+url, {headers: token?{"Authorization":"Bearer "+token}:{}} );
+  if(r.status===401) throw {auth:true, message:"需要登录"};
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok) throw {message: j.error||j.detail||("HTTP "+r.status)};
+  return j;
+}
+
+function showGate(){
+  $("gate").style.display="block"; $("main").style.display="none";
+}
+async function gateLogin(){
+  $("gateErr").textContent="";
+  try{
+    const r = await fetch(API+"/api/login",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({username:$("gateUser").value.trim(),password:$("gatePass").value})});
+    const j = await r.json();
+    if(!r.ok) throw new Error(j.detail||"登录失败");
+    token = j.token; localStorage.setItem("llmwork_token", token);
+    $("gate").style.display="none"; $("main").style.display="block";
+    loadAll();
+  }catch(e){ $("gateErr").textContent = e.message.includes("invalid")?"用户名或密码错误":e.message; }
+}
+
+async function loadAll(){
+  try{
+    const [me, profile, mem, threads] = await Promise.all([
+      jget("/api/me"), jget("/api/debug/profile"), jget("/api/debug/memory"), jget("/api/debug/threads")
+    ]);
+    $("userChip").textContent = "👤 "+me.name+"（"+me.userId+"）";
+    renderStats(profile);
+    renderFacts(mem);
+    renderThreads(threads.threads||[]);
+    // Agent 下拉
+    const ag = await jget("/api/agents");
+    agents = ag.agents||[];
+    const sel=$("agentSel"); const cur=sel.value;
+    sel.innerHTML = agents.map(a=>`<option value="${esc(a.id)}">${esc(a.icon||"")} ${esc(a.name)}</option>`).join("");
+    if(cur) sel.value=cur;
+  }catch(e){
+    if(e.auth){ showGate(); return; }
+    $("stats").innerHTML = `<div class="stat"><div class="k">加载失败</div><div class="v" style="font-size:13px;color:var(--bad)">${esc(e.message)}</div></div>`;
+  }
+  // URL 参数自动选中会话
+  const want = qs.get("thread");
+  if(want && !curThread){ const el=[...document.querySelectorAll(".thread-item")].find(x=>x.dataset.tid===want); if(el) el.click(); }
+}
+
+function renderStats(p){
+  const c = p.cost||{};
+  const s = p.schedules||[];
+  const items = [
+    ["用户", `${p.user.name} <small>${esc(p.user.userId)}</small>`],
+    ["会话数（短期记忆容器）", p.threads.count],
+    ["长期记忆条数", `${p.longTermMemory.count} <small>种子 ${p.longTermMemory.seedCount||0} · 均权 ${p.longTermMemory.avgScore||0}</small>`],
+    ["RAG 文档块", (p.rag&&p.rag.count!==undefined)?p.rag.count:(p.rag&&p.rag.error?"读取失败":"0")],
+    ["定时任务", s.length],
+    ["已启用插件", (p.pluginsEnabled||[]).join(", ")||"无"],
+    ["累计成本", `¥${(c.total_cny||0).toFixed? c.total_cny.toFixed(4):c.total_cny} <small>${c.calls||0} 次调用</small>`],
+  ];
+  $("stats").innerHTML = items.map(([k,v])=>`<div class="stat"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`).join("");
+}
+
+function renderFacts(mem){
+  const items = mem.items || (mem.facts||[]).map(f=>({memory:f, score:null, use_count:0, seed:false}));
+  $("factCnt").textContent = items.length+" 条";
+  const pol = mem.forgetPolicy;
+  if(pol){
+    $("policyTag").textContent = `遗忘策略：半衰期 ${pol.halfLifeDays} 天 · <${pol.forgetThreshold} 删除 · 每次使用 +${pol.boostPerUse}`;
+  }
+  const box=$("facts");
+  if(!items.length){ box.innerHTML='<div class="empty">暂无长期记忆<br>与助理对话几轮后 mem0 会自动抽取记忆</div>'; return; }
+  box.innerHTML = items.map((it,i)=>{
+    const bits = [];
+    if(it.score!==null && it.score!==undefined) bits.push(`权重 ${it.score}`);
+    if(it.use_count) bits.push(`用 ${it.use_count} 次`);
+    if(it.seed) bits.push("种子画像");
+    if(it.last_used) bits.push("上次使用 "+fmtTs(it.last_used));
+    return `<div class="fact"><span class="idx">${String(i+1).padStart(2,"0")}</span>
+      <span style="flex:1">${esc(it.memory)}</span>
+      ${bits.length?`<span class="tag${it.seed?" on":""}">${esc(bits.join(" · "))}</span>`:""}</div>`;
+  }).join("");
+}
+
+function renderThreads(threads){
+  $("threadCnt").textContent = threads.length+" 个";
+  const box=$("threads");
+  if(!threads.length){ box.innerHTML='<div class="empty">暂无会话<br>去对话页聊一轮，会话会出现在这里</div>'; return; }
+  box.innerHTML = threads.map(t=>`
+    <div class="thread-item" data-tid="${esc(t.id)}">
+      <div class="tid">${esc(t.id)}</div>
+      <div class="meta">${t.messageCount} 条消息 · 创建于 ${fmtTs(t.createdAt)}</div>
+    </div>`).join("");
+  box.querySelectorAll(".thread-item").forEach(el=>{
+    el.onclick=()=>{ curThread=el.dataset.tid; box.querySelectorAll(".thread-item").forEach(x=>x.classList.toggle("active",x===el)); loadDetail(); };
+  });
+}
+
+async function loadDetail(){
+  if(!curThread) return;
+  $("detailBox").style.display="block";
+  $("detailTitle").textContent = "② 会话详情：" + curThread;
+  try{
+    const agentId = $("agentSel").value || "general";
+    const j = await jget("/api/debug/threads/"+encodeURIComponent(curThread)+"?agent_id="+encodeURIComponent(agentId));
+    // 短期记忆时间线
+    const msgs = j.shortTermMemory.messages||[];
+    $("msgs").innerHTML = msgs.length
+      ? msgs.map(m=>`<div class="msg"><span class="role ${esc(m.role)}">${esc(m.role)}</span><span class="content">${esc(m.content)}</span></div>`).join("")
+      : '<div class="empty">会话为空</div>';
+    // 上下文结构体
+    $("ctxJson").textContent = JSON.stringify(j.contextStruct, null, 2);
+    const tag=$("ctxTag");
+    tag.textContent = `注入记忆 ${j.contextStruct.willInjectMemories.length} 条 · 窗口 ${j.contextStruct.historyWindow.used}/${j.contextStruct.historyWindow.max} · 约 ${j.contextStruct.estimatedPromptChars} 字符`;
+    tag.classList.add("on");
+  }catch(e){
+    $("msgs").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    $("ctxJson").textContent = "";
+  }
+}
+
+if(token){
+  fetch(API+"/api/me",{headers:{"Authorization":"Bearer "+token}})
+    .then(r=>{ if(r.ok) return r.json(); throw new Error("401"); })
+    .then(me=>{ $("userChip").textContent="👤 "+me.name+"（"+me.userId+"）"; $("main").style.display="block"; loadAll(); })
+    .catch(showGate);
+}else{
+  showGate();
+}
+</script>
+</body>
+</html>

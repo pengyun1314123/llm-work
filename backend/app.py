@@ -40,6 +40,7 @@ import plugins
 import workflows
 import asyncio
 from tools import TOOL_DEFS
+from debug import router as debug_router, init_debug
 
 # 用 FastAPI 的 Header 依赖解析 Bearer token
 from fastapi import Header, Depends
@@ -89,14 +90,39 @@ async def lifespan(app: FastAPI):
     n_agents = registry.load_agents()
     n_servers = len([s for s in registry.all_servers() if s["id"] != registry.BUILTIN_SERVER_ID])
     log.info("动态注册恢复：自定义 Agent %d 个，MCP 服务 %d 个", n_agents, n_servers)
+    # 长期记忆：账号种子画像初始化（无记忆的账号）+ 遗忘衰减维护
+    from memory import seed_all, decay_and_forget
+    try:
+        seeded = await asyncio.to_thread(seed_all)
+        seeded_n = {k: v for k, v in seeded.items() if v}
+        log.info("长期记忆初始化（种子播种）：%s", seeded_n if seeded_n else "各账号均已有记忆，跳过")
+        await asyncio.to_thread(decay_and_forget)
+    except Exception as e:
+        log.warning("记忆初始化/衰减失败（不影响服务启动）：%s", e)
+
+    async def _memory_decay_loop():
+        """每 6 小时执行一次记忆遗忘维护（衰减 + 低权重删除）。"""
+        while True:
+            await asyncio.sleep(6 * 3600)
+            try:
+                stats = await asyncio.to_thread(decay_and_forget)
+                active = {k: v for k, v in stats.items() if v["decayed"] or v["forgotten"]}
+                log.info("记忆遗忘维护：%s", active if active else "无变化")
+            except Exception as e:
+                log.warning("记忆衰减任务异常：%s", e)
+
+    decay_task = asyncio.create_task(_memory_decay_loop())
     try:
         yield
     finally:
         scheduler.stop_scheduler()
+        decay_task.cancel()
         log.info("服务关闭")
 
 
 app = FastAPI(title="llm-work Agent Assistant", version="0.1.0", lifespan=lifespan)
+app.include_router(debug_router)
+init_debug(_threads)  # 调试系统读取内存会话存储（短期记忆）
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

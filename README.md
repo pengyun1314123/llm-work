@@ -57,6 +57,7 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | 对话框 UI（流式/工具卡/确认卡/会话切换） | P0 | `frontend/index.html` |
 | **MCP 真实外部工具**（stdio 协议） | P1/S2 | `backend/mcp_client.py` `backend/mcp_server/tools_server.py` |
 | **长期记忆**（mem0 + 本地 Qdrant，应用侧硬隔离） | P1/S2 | `backend/memory.py` |
+| **记忆权重与遗忘**（种子画像初始化、使用强化 +0.15、半衰期 14 天衰减、低权重遗忘） | P1 | `backend/memory.py`（score/reinforce/decay_and_forget） |
 | **JWT 鉴权 + 多租户隔离** | P1/S3 | `backend/auth.py` `backend/app.py` |
 | **可观测性**（OTel 语义 trace/span → JSONL） | P1/S3 | `backend/observability.py` |
 | **流式可恢复**（断线续传，不重跑 Agent） | P1/S3 | `backend/resume.py` + 前端重连 |
@@ -127,6 +128,7 @@ backend/
   app.py / config.py / events.py / gateway.py / intent.py / tools.py
   logging_setup.py       分级日志（logs/ 目录，按天滚动，保留 14 天）
   registry.py            动态注册中心（自定义 Agent 热插拔 + MCP 服务注册，数据 .traces/agents.json 与 mcp_servers.json）
+  debug.py               调试系统（长期记忆/短期记忆/会话上下文结构体，仅登录用户）
   orchestrator.py        编排核心（HITL / 委派 / RAG / A2UI / 多模态 / 插件注入）
   mcp_client.py + mcp_server/tools_server.py   MCP 真工具
   memory.py              长期记忆（mem0 + 本地 Qdrant，数据 .mem0_data/）
@@ -142,7 +144,7 @@ backend/
   workflows.py           可视化编排（工作流 DAG）
   a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
   tests/                 31 个测试
-frontend/   对话页（index.html）+ Agent 后台卡片页（agents.html）+ 验证规划（README.md）
+frontend/   对话页（index.html）+ Agent 后台卡片页（agents.html）+ 调试系统（debug.html）+ 验证规划（README.md）
 docs/       开源调研、特性清单与选型建议
 ```
 
