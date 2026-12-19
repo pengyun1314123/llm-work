@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Redis 管理 · 全能助理</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --text:#e6edf3; --muted:#8b949e;
+    --border:#30363d; --accent:#5b8cff; --accent2:#8b5cf6; --ok:#3fb950; --bad:#f85149; --warn:#d29922;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;height:100vh;display:flex;flex-direction:column}
+  .topbar{height:52px;border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 20px;gap:12px;flex-shrink:0}
+  .topbar h1{font-size:14px;font-weight:500}
+  .topbar .sub{font-size:11px;color:var(--muted)}
+  .topbar .actions{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .chip{font-size:11px;padding:3px 9px;border-radius:12px;background:var(--panel2);color:var(--muted);border:1px solid var(--border)}
+  .chip.ok{color:var(--ok)} .chip.bad{color:var(--bad)}
+  button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 12px;font-size:12px;font-family:inherit;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;color:#fff}
+  button.danger:hover{border-color:var(--bad);color:var(--bad)}
+  .wrap{flex:1;overflow-y:auto;padding:20px 32px}
+  .section-title{font-size:13px;color:var(--muted);margin:8px 0 12px;display:flex;align-items:center;gap:10px}
+  /* 登录门 */
+  .gate{max-width:420px;margin:60px auto;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:26px;display:flex;flex-direction:column;gap:12px}
+  .gate h2{font-size:15px}
+  .gate p{font-size:12px;color:var(--muted);line-height:1.7}
+  .gate input{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13px;outline:none;width:100%}
+  .gate input:focus{border-color:var(--accent)}
+  .gate .err{color:var(--bad);font-size:12px;min-height:15px}
+  /* 统计卡 */
+  .stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;max-width:1200px}
+  .stat{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px}
+  .stat .k{font-size:11px;color:var(--muted)}
+  .stat .v{font-size:20px;font-weight:600;margin-top:4px}
+  .stat .v small{font-size:11px;color:var(--muted);font-weight:400}
+  /* 键表格 */
+  table{width:100%;border-collapse:collapse;font-size:12px;max-width:1200px;background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+  th{background:var(--panel2);color:var(--muted);font-weight:500;text-align:left;padding:8px 10px;font-size:11px;white-space:nowrap}
+  td{padding:7px 10px;border-top:1px solid var(--border);vertical-align:top}
+  tr.click{cursor:pointer} tr.click:hover{background:var(--panel2)}
+  td.mono{font-family:ui-monospace,Menlo,monospace;font-size:11px}
+  .tag{font-size:10px;padding:2px 8px;border-radius:10px;border:1px solid var(--border);color:var(--muted);background:var(--panel2);white-space:nowrap;display:inline-block}
+  .tag.on{color:var(--ok);border-color:rgba(63,185,80,.4)}
+  .tag.warn{color:var(--warn);border-color:rgba(210,153,34,.4)}
+  .tag.bad{color:var(--bad);border-color:rgba(248,81,73,.4)}
+  .toolbar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap;max-width:1200px}
+  input,textarea,select{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:12px;outline:none;font-family:inherit}
+  input:focus,textarea:focus{border-color:var(--accent)}
+  input.mono{font-family:ui-monospace,Menlo,monospace}
+  textarea{width:100%;resize:vertical;font-family:ui-monospace,Menlo,monospace;font-size:11.5px;line-height:1.6}
+  .empty{color:var(--muted);font-size:12.5px;padding:26px;text-align:center;line-height:1.8}
+  /* 编辑面板 */
+  .editor{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px;max-width:1200px;display:flex;flex-direction:column;gap:10px}
+  .editor .meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px}
+  .editor .meta .keyname{font-family:ui-monospace,Menlo,monospace;color:var(--accent);font-size:12px}
+  .hrow{display:flex;gap:8px;align-items:center}
+  .hrow input.field{flex:0 0 220px;font-family:ui-monospace,Menlo,monospace}
+  .hrow textarea.val{flex:1;min-height:34px}
+  .listrow{display:flex;gap:8px;align-items:flex-start}
+  .listrow .idx{color:var(--accent2);font-family:ui-monospace,Menlo,monospace;font-size:11px;padding-top:9px;flex-shrink:0;width:34px;text-align:right}
+  .hint{font-size:11px;color:var(--muted);margin-top:18px;line-height:1.8;max-width:1200px}
+  .cols{display:flex;gap:16px;max-width:1200px;align-items:flex-start;flex-wrap:wrap}
+  .col{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+  .col-head{padding:10px 14px;border-bottom:1px solid var(--border);font-size:12.5px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
+  .msglog{max-height:340px;overflow-y:auto;min-width:520px;flex:1}
+  .msg{padding:7px 14px;border-bottom:1px solid var(--border);font-size:11.5px;line-height:1.6;font-family:ui-monospace,Menlo,monospace}
+  .msg .t{color:var(--muted)}
+  .msg .via-r{color:var(--ok)} .msg .via-b{color:var(--warn)}
+  .pc{min-width:380px;flex:1}
+  .pc .row{padding:7px 14px;border-bottom:1px solid var(--border);font-size:12px;line-height:1.7}
+  .pc .row .nm{font-weight:600}
+  .pc .row .wh{font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:var(--muted)}
+  hr{border:none;border-top:1px solid var(--border);margin:22px 0;max-width:1200px}
+  .err{color:var(--bad);font-size:12px}
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>🗄️ Redis 管理</h1>
+    <span class="sub">llmwork:* 数据查看 / 编辑 · Topic 生产消费者状态（仅 admin）</span>
+    <div class="actions">
+      <span class="chip" id="beChip">--</span>
+      <span class="chip" id="userChip">👤 --</span>
+      <button onclick="loadAll()">🔄 刷新</button>
+      <button onclick="location.href='debug.html'">🔍 调试系统</button>
+      <button onclick="location.href='agents.html'">⚙️ Agent 后台</button>
+      <button class="primary" onclick="location.href='index.html'">💬 回到对话页</button>
+    </div>
+  </div>
+
+  <!-- 登录门 -->
+  <div class="gate" id="gate" style="display:none">
+    <h2>🔐 Redis 管理需要 admin 登录</h2>
+    <p>本页可查看与编辑 <b>所有用户</b> 的存储数据（llmwork:* 前缀），并观察 MQ Topic 状态，
+       仅限 admin 账号使用。普通账号请使用调试系统（只能看自己的数据）。</p>
+    <input id="gateUser" placeholder="用户名" value="admin">
+    <input id="gatePass" placeholder="密码" type="password" value="admin123">
+    <div class="err" id="gateErr"></div>
+    <button class="primary" onclick="gateLogin()">登录</button>
+    <div style="font-size:11px;color:var(--muted)">仅支持 admin（admin123）</div>
+  </div>
+
+  <div class="wrap" id="main" style="display:none">
+    <div class="section-title">① 存储概览（只统计我们创建的 llmwork:* 数据）</div>
+    <div class="stats" id="stats"></div>
+
+    <hr>
+
+    <div class="section-title">② 键数据管理（点击行查看 / 编辑 / 删除）</div>
+    <div class="toolbar">
+      <input class="mono" id="patInput" value="llmwork:*" style="width:260px" placeholder="llmwork:* 模式">
+      <button onclick="loadKeys()">🔍 筛选</button>
+      <span class="tag" id="keyCnt">--</span>
+    </div>
+    <div id="keyTableBox"></div>
+
+    <div id="editorBox" style="display:none;margin-top:16px">
+      <div class="editor">
+        <div class="meta">
+          <span class="keyname" id="edKey">--</span>
+          <span class="tag" id="edType">--</span>
+          <span class="tag" id="edTtl">--</span>
+          <span class="tag" id="edSize">--</span>
+          <span style="flex:1"></span>
+          <input class="mono" id="edTtlInput" style="width:110px" placeholder="TTL 秒 / -1" title="TTL 秒数；-1 表示永不过期">
+          <button onclick="updateTtl()">⏱ 更新 TTL</button>
+          <button class="danger" onclick="delKey()">🗑 删除键</button>
+        </div>
+        <div id="edBody"></div>
+        <div class="meta">
+          <span style="flex:1"></span>
+          <button class="primary" onclick="saveKey()">💾 保存修改</button>
+          <button onclick="closeEditor()">收起</button>
+        </div>
+        <div class="err" id="edErr"></div>
+      </div>
+    </div>
+
+    <hr>
+
+    <div class="section-title">③ Topic 状态（只展示我们使用的 topic：llmwork:notify:{uid}）</div>
+    <div id="topicTop"></div>
+    <div class="cols" style="margin-top:12px">
+      <div class="col pc">
+        <div class="col-head">🏭 生产者 / 消费者登记</div>
+        <div id="pcList"></div>
+      </div>
+      <div class="col pc msglog">
+        <div class="col-head">📮 最近消息（生产侧环形日志，最近 100 条）<span class="tag" id="msgCnt">--</span></div>
+        <div id="msgLog"></div>
+      </div>
+    </div>
+
+    <div class="hint">
+      说明：<b>键管理</b>只允许操作 llmwork:* 前缀（我们创建的数据），编辑 string 整值替换、hash 支持整表/单字段、
+      list/set 整表替换；未显式改 TTL 时保存会<b>保留原 TTL</b>（键设计均带 TTL，避免编辑后永生）。
+      Redis 不可用时自动降级为内存数据的兜底查看（thread/task/setting，run 缓冲内存模式不落盘）。
+      <b>Topic</b>：我们只使用 Redis Pub/Sub 频道 llmwork:notify:{uid}（按用户一频道）+ 模式订阅 llmwork:notify:*；
+      Pub/Sub 即发即失不落盘，"消息状态"展示的是生产侧最近 100 条环形日志与计数器，而非历史堆积；
+      定时任务（proactive）是直连进程内 PushBus 的特殊生产者，不经 Redis，已在登记中单独标注。
+    </div>
+  </div>
+
+<script>
+const API = "http://127.0.0.1:8000";
+let token = localStorage.getItem("llmwork_token") || "";
+let curKey = null;
+let curDetail = null;
+
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function fmtTs(t){ return t? new Date(t*1000).toLocaleString("zh-CN") : "-"; }
+function fmtSize(b){ if(!b) return "0 B"; if(b<1024) return b+" B"; if(b<1048576) return (b/1024).toFixed(1)+" KB"; return (b/1048576).toFixed(2)+" MB"; }
+function fmtTtl(ttl){ if(ttl===null||ttl===undefined) return "无跟踪"; if(ttl<0) return "永不过期";
+  if(ttl<3600) return ttl+"s"; if(ttl<86400) return Math.round(ttl/3600)+"h"; return Math.round(ttl/86400)+"d"; }
+
+async function jget(url){
+  const r = await fetch(API+url, {headers: token?{"Authorization":"Bearer "+token}:{}} );
+  if(r.status===401) throw {auth:true, message:"需要登录"};
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok) throw {status:r.status, message: j.error||j.detail||("HTTP "+r.status)};
+  return j;
+}
+async function jsend(method,url,body){
+  const r = await fetch(API+url, {method, headers:{...(token?{"Authorization":"Bearer "+token}:{}),"Content-Type":"application/json"}, body:body?JSON.stringify(body):undefined});
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok) throw {status:r.status, message: j.error||j.detail||("HTTP "+r.status)};
+  return j;
+}
+
+function showGate(){ $("gate").style.display="block"; $("main").style.display="none"; }
+async function gateLogin(){
+  $("gateErr").textContent="";
+  try{
+    const r = await fetch(API+"/api/login",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({username:$("gateUser").value.trim(),password:$("gatePass").value})});
+    const j = await r.json();
+    if(!r.ok) throw new Error(j.detail||"登录失败");
+    token = j.token; localStorage.setItem("llmwork_token", token);
+    $("gate").style.display="none"; $("main").style.display="block";
+    loadAll();
+  }catch(e){ $("gateErr").textContent = e.message.includes("invalid")?"用户名或密码错误":e.message; }
+}
+
+async function loadAll(){
+  try{
+    const me = await jget("/api/me");
+    if(me.userId!=="admin"){ $("gateErr").textContent="本页仅 admin 账号可用，当前登录："+me.name; showGate(); return; }
+    $("userChip").textContent = "👤 "+me.name;
+    const [ov, tp] = await Promise.all([jget("/api/redisadmin/overview"), jget("/api/redisadmin/topics")]);
+    renderOverview(ov); renderTopics(tp); loadKeys();
+  }catch(e){
+    if(e.auth || e.status===403){ showGate(); return; }
+    $("stats").innerHTML = `<div class="stat"><div class="k">加载失败</div><div class="v" style="font-size:13px;color:var(--bad)">${esc(e.message)}</div></div>`;
+  }
+}
+
+function renderOverview(ov){
+  const be = ov.backend;
+  const c = $("beChip");
+  c.textContent = be==="redis" ? "🟢 Redis" : "🟡 内存降级";
+  c.className = "chip "+(be==="redis"?"ok":"bad");
+  const r = ov.redis||{};
+  const items = [
+    ["存储后端", be==="redis" ? `Redis <small>v${esc(r.version||"?")}</small>` : "内存（Redis 不可用）"],
+    ["Redis 内存占用", r.usedMemoryHuman||"-"],
+    ["llmwork 键总数", `${ov.totalKeys} <small>库内全部 ${r.db0Keys??"-"} 键</small>`],
+    ["我们数据体积", fmtSize(ov.totalSizeBytes)],
+    ["Redis 在线客户端", r.connectedClients??"-"],
+    ["Redis 运行天数", r.uptimeDays??"-"],
+  ];
+  (ov.families||[]).forEach(f=>items.push([f.family, `${f.count} 键 <small>${fmtSize(f.sizeBytes)}</small>`]));
+  $("stats").innerHTML = items.map(([k,v])=>`<div class="stat"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`).join("");
+}
+
+async function loadKeys(){
+  const pat = $("patInput").value.trim()||"llmwork:*";
+  try{
+    const j = await jget("/api/redisadmin/keys?pattern="+encodeURIComponent(pat));
+    $("keyCnt").textContent = j.count+" 个键"+(j.note?(" · "+j.note):"");
+    if(!j.keys.length){ $("keyTableBox").innerHTML='<div class="empty">没有匹配的键<br>去对话页聊一轮 / 跑一个工作流，数据就会出现</div>'; return; }
+    $("keyTableBox").innerHTML = `<table><thead><tr>
+      <th>键名</th><th>键族</th><th>类型</th><th>TTL</th><th>大小</th><th>预览</th></tr></thead><tbody>`+
+      j.keys.map(k=>`<tr class="click" data-k="${esc(k.key)}">
+        <td class="mono">${esc(k.key)}</td>
+        <td><span class="tag">${esc(k.family)}</span></td>
+        <td class="mono">${esc(k.type)}</td>
+        <td>${k.ttl===null?'<span class="tag warn">无跟踪</span>':(k.ttl<0?'<span class="tag warn">永不过期</span>':fmtTtl(k.ttl))}</td>
+        <td>${fmtSize(k.sizeBytes)}</td>
+        <td class="mono" style="color:var(--muted);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(k.preview)}</td>
+      </tr>`).join("")+`</tbody></table>`;
+    $("keyTableBox").querySelectorAll("tr.click").forEach(el=>{ el.onclick=()=>openKey(el.dataset.k); });
+  }catch(e){ $("keyTableBox").innerHTML=`<div class="empty err">${esc(e.message)}</div>`; }
+}
+
+async function openKey(key){
+  curKey = key;
+  $("editorBox").style.display="block";
+  $("edErr").textContent="";
+  $("edKey").textContent = key;
+  try{
+    const d = await jget("/api/redisadmin/key?key="+encodeURIComponent(key));
+    curDetail = d;
+    $("edType").textContent = d.type;
+    $("edTtl").textContent = "TTL "+fmtTtl(d.ttl);
+    $("edSize").textContent = fmtSize(d.sizeBytes);
+    $("edTtlInput").value = "";
+    renderEditor(d);
+    $("editorBox").scrollIntoView({behavior:"smooth"});
+  }catch(e){
+    $("edBody").innerHTML = `<div class="empty err">${esc(e.message)}</div>`;
+  }
+}
+
+function renderEditor(d){
+  const body = $("edBody");
+  if(d.type==="string"){
+    const val = typeof d.value==="string" ? d.value : JSON.stringify(d.value,null,2);
+    body.innerHTML = `<textarea id="edVal" rows="${Math.min(18,Math.max(4,val.split("\n").length+1))}">${esc(val)}</textarea>
+      <div class="meta"><button onclick="prettyJson()">✨ 格式化 JSON</button>
+      <span style="font-size:11px;color:var(--muted)">string 整值替换；保存时若为合法 JSON 会以解析后的对象回写（内存降级模式），Redis 模式按原文写入</span></div>`;
+  }else if(d.type==="hash"){
+    const fields = Object.entries(d.value||{});
+    body.innerHTML = `<div id="hashRows">`+
+      (fields.length?fields.map(([k,v])=>hashRow(k,v)).join(""):'<div class="empty">空 hash</div>')+
+      `</div><div class="meta"><button onclick="addHashRow()">＋ 添加字段</button>
+      <span style="font-size:11px;color:var(--muted)">保存时整表替换（删除的行 = 删除的字段）</span></div>`;
+  }else if(d.type==="list"){
+    const items = d.value||[];
+    body.innerHTML = `<div id="listRows">`+
+      (items.length?items.map((v,i)=>listRow(i,v)).join(""):'<div class="empty">空 list</div>')+
+      `</div><div class="meta"><button onclick="addListRow()">＋ 添加项</button>
+      <span style="font-size:11px;color:var(--muted)">保存时整表替换（顺序 = 列表顺序${d.length>items.length?"；仅展示前 "+items.length+" 条":""}）</span></div>`;
+  }else if(d.type==="set"){
+    const members = d.value||[];
+    body.innerHTML = `<textarea id="edSet" rows="${Math.min(14,Math.max(4,members.length+1))}">${esc(members.join("\n"))}</textarea>
+      <div class="meta"><span style="font-size:11px;color:var(--muted)">set：每行一个成员，保存时整表替换</span></div>`;
+  }else{
+    body.innerHTML = `<div class="empty">${esc(d.value||"暂不支持在线编辑的类型")}</div>`;
+  }
+}
+function hashRow(k,v){ return `<div class="hrow"><input class="field" value="${esc(k)}" placeholder="字段名"><textarea class="val" rows="1">${esc(v)}</textarea><button class="danger" onclick="this.parentNode.remove()">✕</button></div>`; }
+function listRow(i,v){ return `<div class="listrow"><span class="idx">${i}</span><textarea class="val" rows="1">${esc(v)}</textarea><button class="danger" onclick="this.parentNode.remove()">✕</button></div>`; }
+function addHashRow(){ $("hashRows").appendChild(document.createElement("template")).innerHTML=hashRow("",""); $("hashRows").appendChild($("hashRows").querySelector("template").content.firstChild); $("hashRows").querySelector("template").remove(); }
+function addListRow(){ const n=$("listRows").children.length; $("listRows").insertAdjacentHTML("beforeend", listRow(n,"")); }
+function prettyJson(){
+  const ta=$("edVal");
+  try{ ta.value = JSON.stringify(JSON.parse(ta.value),null,2); $("edErr").textContent=""; }
+  catch(e){ $("edErr").textContent = "JSON 解析失败："+e.message; }
+}
+
+async function saveKey(){
+  if(!curKey) return;
+  $("edErr").textContent="";
+  try{
+    const t = curDetail.type;
+    if(t==="string"){
+      await jsend("PUT","/api/redisadmin/key",{key:curKey, value:$("edVal").value});
+    }else if(t==="hash"){
+      const fields={};
+      document.querySelectorAll("#hashRows .hrow").forEach(row=>{
+        const k=row.querySelector("input").value.trim();
+        if(k) fields[k]=row.querySelector("textarea").value;
+      });
+      await jsend("PUT","/api/redisadmin/key",{key:curKey, value:fields});
+    }else if(t==="list"){
+      const items=[...document.querySelectorAll("#listRows .listrow textarea")].map(ta=>ta.value);
+      await jsend("PUT","/api/redisadmin/key",{key:curKey, value:items});
+    }else if(t==="set"){
+      const members=$("edSet").value.split("\n").map(s=>s.trim()).filter(Boolean);
+      await jsend("PUT","/api/redisadmin/key",{key:curKey, value:members});
+    }else{ throw {message:"该类型不支持在线编辑"}; }
+    $("edErr").textContent="";
+    $("edErr").style.color="var(--ok)";
+    $("edErr").textContent="✅ 已保存";
+    setTimeout(()=>{ $("edErr").style.color="var(--bad)"; $("edErr").textContent=""; },1800);
+    openKey(curKey); loadKeys();
+  }catch(e){ $("edErr").textContent="保存失败："+e.message; }
+}
+
+async function updateTtl(){
+  if(!curKey) return;
+  const raw=$("edTtlInput").value.trim();
+  if(raw===""){ $("edErr").textContent="请输入 TTL 秒数（-1 表示永不过期）"; return; }
+  try{
+    const j=await jsend("POST","/api/redisadmin/key/ttl",{key:curKey, ttlSeconds:parseFloat(raw)});
+    $("edErr").textContent="✅ TTL 已更新"+(j.note?("（"+j.note+"）"):"");
+    setTimeout(()=>$("edErr").textContent="",2000);
+    openKey(curKey); loadKeys();
+  }catch(e){ $("edErr").textContent="TTL 更新失败："+e.message; }
+}
+
+async function delKey(){
+  if(!curKey) return;
+  if(!confirm("确认删除键？\n"+curKey+"\n\n该操作直接删除 Redis 数据，不可恢复。")) return;
+  try{
+    await jsend("DELETE","/api/redisadmin/key?key="+encodeURIComponent(curKey));
+    closeEditor(); loadKeys();
+  }catch(e){ $("edErr").textContent="删除失败："+e.message; }
+}
+function closeEditor(){ $("editorBox").style.display="none"; curKey=null; curDetail=null; }
+
+function renderTopics(t){
+  const be = t.backend;
+  const live = t.live||{};
+  // 实时频道 + 桥接 + PushBus 统计
+  const chanRows = (live.channels||[]).map(c=>`<tr><td class="mono">${esc(c.channel)}</td><td>${c.subscribers}</td></tr>`).join("");
+  const b = t.bridge||{};
+  $("topicTop").innerHTML = `
+    <div class="stats">
+      <div class="stat"><div class="k">桥接线程（psubscribe llmwork:notify:*）</div>
+        <div class="v">${b.healthy?'<span style="color:var(--ok)">健康</span>':'<span style="color:var(--bad)">未运行</span>'} <small>已转发 ${b.messages||0} 条</small></div></div>
+      <div class="stat"><div class="k">活跃频道（PUBSUB CHANNELS）</div><div class="v">${(live.channels||[]).length} <small>NUMPAT ${live.numPat??0}</small></div></div>
+      <div class="stat"><div class="k">PushBus 订阅（SSE 标签页）</div><div class="v">${t.pushBus.totalSubscribers} <small>${esc(Object.keys(t.pushBus.subscribers||{}).join(",")||"无")}</small></div></div>
+      <div class="stat"><div class="k">通知计数</div><div class="v">${t.notifyStats.published} <small>Redis ${t.notifyStats.viaRedis} / 总线 ${t.notifyStats.viaBus} · 投递 ${t.pushBus.delivered}${t.pushBus.dropped?(" · 丢弃 "+t.pushBus.dropped):""}</small></div></div>
+    </div>
+    ${(live.channels||[]).length?`<table style="margin-top:12px"><thead><tr><th>活跃频道</th><th>实时订阅者数（NUMSUB）</th></tr></thead><tbody>${chanRows}</tbody></table>`:""}
+    ${be!=="redis"?'<div class="empty err" style="padding:10px">内存降级模式：无 Redis Pub/Sub，通知全部走进程内 PushBus（via=bus）</div>':""}`;
+
+  // 生产者 / 消费者登记
+  let pc="";
+  (t.topics||[]).forEach(tp=>{
+    pc += `<div class="row"><span class="nm">📨 Topic：${esc(tp.name)}</span>
+      <div class="wh">${esc(tp.kind)} · ${esc(tp.purpose)}</div>
+      <div class="wh">匹配：${esc(tp.match)}</div></div>`;
+    pc += `<div class="row"><span class="nm">🏭 生产者</span>`;
+    [...(tp.producers||[]),...(tp.producersExtra||[])].forEach(p=>{
+      pc += `<div class="row"><span class="nm">· ${esc(p.name)}</span><div class="wh">${esc(p.where)} → 事件：${esc((p.events||[]).join(", "))}</div></div>`;
+    });
+    pc += `</div><div class="row"><span class="nm">🎧 消费者</span>`;
+    (tp.consumers||[]).forEach(c=>{
+      pc += `<div class="row"><span class="nm">· ${esc(c.name)}</span><div class="wh">${esc(c.where)}</div></div>`;
+    });
+    pc += `</div>`;
+  });
+  $("pcList").innerHTML = pc;
+
+  // 最近消息日志
+  const msgs = t.recentMessages||[];
+  $("msgCnt").textContent = msgs.length+" 条 · 累计发布 "+t.notifyStats.published;
+  $("msgLog").innerHTML = msgs.length ? msgs.map(m=>`
+    <div class="msg"><span class="t">[${fmtTs(m.ts)}]</span> <span class="${m.via==="redis"?"via-r":"via-b"}">${m.via==="redis"?"Redis MQ":"进程内总线"}</span>
+    → ${esc(m.channel)} <span class="tag">${esc(m.type||"(无 type)")}</span><br>
+    <span style="color:var(--muted)">${esc(JSON.stringify(m.payload).slice(0,180))}</span></div>`).join("")
+    : '<div class="empty">还没有通知消息<br>跑一个工作流或后台任务（完成时会发 MQ 事件），就会出现在这里</div>';
+}
+
+if(token){
+  fetch(API+"/api/me",{headers:{"Authorization":"Bearer "+token}})
+    .then(r=>{ if(r.ok) return r.json(); throw new Error("401"); })
+    .then(me=>{
+      if(me.userId!=="admin"){ showGate(); $("gateErr").textContent="本页仅 admin 账号可用，当前登录："+me.name; return; }
+      $("userChip").textContent="👤 "+me.name; $("main").style.display="block"; loadAll(); })
+    .catch(showGate);
+}else{
+  showGate();
+}
+</script>
+</body>
+</html>

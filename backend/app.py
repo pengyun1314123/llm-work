@@ -44,6 +44,7 @@ import workflows
 import asyncio
 from tools import TOOL_DEFS
 from debug import router as debug_router, init_debug
+from redisadmin import router as redisadmin_router
 
 # 用 FastAPI 的 Header 依赖解析 Bearer token
 from fastapi import Header, Depends
@@ -188,15 +189,20 @@ async def lifespan(app: FastAPI):
             ps = store.subscribe_bridge()
             if not ps:
                 return
-            for msg in ps.listen():
-                if msg.get("type") != "pmessage":
-                    continue
-                try:
-                    uid = str(msg.get("channel", "")).rsplit(":", 1)[-1]
-                    payload = json.loads(msg.get("data", "{}"))
-                    _loop.call_soon_threadsafe(scheduler.push_bus.publish, uid, payload)
-                except Exception:
-                    continue
+            scheduler.mq_bridge_state.update(running=True, started=time.time())
+            try:
+                for msg in ps.listen():
+                    if msg.get("type") != "pmessage":
+                        continue
+                    try:
+                        uid = str(msg.get("channel", "")).rsplit(":", 1)[-1]
+                        payload = json.loads(msg.get("data", "{}"))
+                        scheduler.mq_bridge_state["messages"] += 1
+                        _loop.call_soon_threadsafe(scheduler.push_bus.publish, uid, payload)
+                    except Exception:
+                        continue
+            finally:
+                scheduler.mq_bridge_state["running"] = False
 
         threading.Thread(target=_mq_bridge, daemon=True, name="mq-bridge").start()
         log.info("MQ 桥接已启动（Redis Pub/Sub llmwork:notify:* → /api/events）")
@@ -256,6 +262,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="llm-work Agent Assistant", version="0.1.0", lifespan=lifespan)
 app.include_router(debug_router)
+app.include_router(redisadmin_router)
 init_debug(_threads)  # 调试系统读取内存会话存储（短期记忆）
 app.add_middleware(
     CORSMiddleware,

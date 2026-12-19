@@ -3,7 +3,7 @@
 多模型接入 + 内置多种 Agent + 对话框交互的全能助理。**S0–S5 完整可运行闭环**：
 意图路由 → Agent 执行 → 工具调用（内置/MCP/沙箱/RAG）→ 人工确认 → 多 Agent 协作 → 生成式 UI，
 全程 AG-UI 风格 SSE 事件流，支持断线续传、智能选模、成本控制、语音/图片、定时任务、插件与可视化编排。
-已具备长期记忆、JWT 多租户隔离、OpenTelemetry 可观测。**31 个测试全通过**。
+已具备长期记忆、JWT 多租户隔离、OpenTelemetry 可观测、Redis 存储分层（会话/任务跨重启，降级内存）与可恢复任务（工作流异步执行 + MQ 完成通知）。**31 个测试全通过**。
 
 ## 架构
 
@@ -123,7 +123,7 @@ cd backend
 ~/.local/bin/python3.11 -m pytest tests/ -q       # 31 passed（含真实 API 端到端）
 ```
 
-> **手动验收**：完整功能测试清单（S1–S10 共 94 项，含操作步骤、curl 命令与预期结果）见
+> **手动验收**：完整功能测试清单（S1–S11 共 108 项，含操作步骤、curl 命令与预期结果）见
 > [`docs/S0-S5测试清单.md`](docs/S0-S5测试清单.md)。
 
 ## 演示入口
@@ -156,6 +156,8 @@ backend/
   scheduler.py           定时任务 + 主动推送总线
   plugins/ + plugins.py  插件市场（声明式 manifest）
   workflows.py           可视化编排（工作流 DAG）
+  store.py               统一存储层（Redis 优先 + 内存降级：会话/run 缓冲/任务/设置/MQ Pub-Sub）
+  tasks.py               可恢复任务注册表（状态机 + 启动恢复 + 手动继续/放弃）
   a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
   tests/                 31 个测试
 frontend/   对话页（index.html）+ Agent 后台（agents.html）+ 调试系统（debug.html）+ 知识库管理（kb.html）+ 验证规划（README.md）
@@ -185,14 +187,34 @@ docs/       开源调研、特性清单与选型建议
 - **第三方库降噪**：httpx/mem0/posthog/qdrant 等压到 WARNING，业务主日志不被 SDK 细节淹没。
 - **级别可调**：环境变量 `LOG_LEVEL=DEBUG` 覆盖默认 INFO。
 
+## 存储与可恢复任务（默认 Redis，降级内存）
+
+**存储分层**（`backend/store.py`，业内标准 cloud-native 做法）：
+
+| 数据 | Redis Key | TTL |
+|---|---|---|
+| 会话（短期记忆） | `llmwork:thread:{uid}:{tid}` | 7 天 |
+| run 事件缓冲（断点续传帧） | `llmwork:run:{run_id}:frames/meta` | 24 小时 |
+| 任务记录 | `llmwork:task:{run_id}` | 7 天 |
+| 用户设置 | `llmwork:setting:{uid}` | 30 天 |
+
+- 启动时 PING `redis://127.0.0.1:6379/0`（本机 Redis 8.10.3，easy-envs 编译版）；不可用**自动降级内存**，`/api/health` 的 `store` 字段上报当前后端（redis/memory）
+- **跨重启能力**（仅 Redis 后端）：会话消息、run 事件帧、任务记录全部保留——断点续传可在服务重启后凭 runId 回放（帧从 Redis 重建）
+
+**任务模型**（`backend/tasks.py`）：
+
+- 同步交互（chat SSE）：客户端断开**不取消执行**（业内标准解耦执行与连接），可凭 runId 续传；进程重启才会遗留 `running` → 启动时标记 `interrupted`
+- 异步任务（工作流）：立即返回 taskId，后台执行，进度写任务记录，**完成/失败必发 MQ 事件**（Redis Pub/Sub `llmwork:notify:{uid}` → 桥接线程 → 进程内 PushBus → `/api/events` SSE → 前端 toast）
+- **继续未完成任务由用户决定**：topbar【📋 任务】面板逐个 ▶继续 / ✕放弃；页面"重启后自动继续"开关存 Redis（`PUT /api/settings`）
+- **服务端配置**：环境变量 `AUTO_RESUME_TASKS=1` → 启动时自动继续全部遗留任务（优先级高于用户设置）
+
 ## 未实现 / 规划中（明确标注，避免误解）
 
 以下能力**当前未实现**，仅作为下一步方向（详细见 `docs/开源调研-特性清单与选型建议.md`）：
 
 - 真实联网搜索工具（现 `web_search` 为模拟返回）
 - Langfuse / OTLP 远程 trace 导出（现落本地 JSONL）
-- resume 断点续传缓冲换 Redis Stream（现为单机内存）
-- 会话（短期记忆）持久化——现为内存态，**重启即清空**；长期记忆已持久化不受影响
+- 任务队列换 Redis Stream / Celery（现为 asyncio 后台任务 + Pub/Sub 通知，单进程内；多 worker 水平扩展需上真队列）
 - 内置 4 个 Agent 的可视化编辑/删除（现为代码内置，仅自定义 Agent 可视化管理；如需可加"覆盖配置"层）
 - Qdrant 换 Server 独立部署模式（现为 local 嵌入式，单进程文件锁，不可双实例同时跑）
 - 接入真实 RAGFlow 知识库、语音 TTS 换云端高质量音色

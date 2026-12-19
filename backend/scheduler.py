@@ -43,6 +43,9 @@ class PushBus:
 
     def __init__(self):
         self._subs: dict[str, list[asyncio.Queue]] = {}
+        # 观测计数（管理页 Topic 状态用；进程内，重启清零）
+        self.delivered = 0   # 累计投递到订阅者队列的消息数
+        self.dropped = 0     # 投递失败（队列满/异常）次数
 
     def subscribe(self, user_id: str) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
@@ -54,15 +57,23 @@ class PushBus:
         if q in subs:
             subs.remove(q)
 
+    def snapshot(self) -> dict:
+        """当前订阅情况快照（SSE 消费者 = 每条订阅一个浏览器标签页）。"""
+        return {uid: len(qlist) for uid, qlist in self._subs.items() if qlist}
+
     def publish(self, user_id: str, payload: dict):
         for q in list(self._subs.get(user_id, [])):
             try:
                 q.put_nowait(payload)
+                self.delivered += 1
             except Exception:
-                pass
+                self.dropped += 1
 
 
 push_bus = PushBus()
+
+# MQ 桥接状态（app lifespan 的桥接线程维护；Redis 模式下 llmwork:notify:* → PushBus）
+mq_bridge_state = {"running": False, "started": 0.0, "messages": 0}
 _schedules: dict[str, Schedule] = {}
 _scheduler_task: asyncio.Task | None = None
 

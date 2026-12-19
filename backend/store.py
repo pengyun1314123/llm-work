@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 
 REDIS_URL = "redis://127.0.0.1:6379/0"
 
@@ -40,6 +41,9 @@ class Store:
         self._m_runs: dict[str, dict] = {}
         self._m_tasks: dict[str, dict] = {}
         self._m_settings: dict[str, dict] = {}
+        # MQ 观测：最近通知环形缓冲 + 计数器（管理页 Topic 状态用；进程内，重启清零）
+        self.notify_log: deque = deque(maxlen=100)
+        self.notify_stats = {"published": 0, "viaRedis": 0, "viaBus": 0}
         try:
             import redis as redis_mod
 
@@ -283,6 +287,19 @@ class Store:
 
     NOTIFY_CHANNEL = "llmwork:notify:{uid}"
 
+    def _record_notify(self, uid: str, payload: dict, via: str) -> None:
+        """生产侧观测：记录一条最近通知（管理页 Topic 消息日志数据源）。"""
+        self.notify_stats["published"] += 1
+        self.notify_stats["viaRedis" if via == "redis" else "viaBus"] += 1
+        self.notify_log.append({
+            "ts": time.time(),
+            "uid": uid,
+            "channel": self.NOTIFY_CHANNEL.format(uid=uid),
+            "type": str(payload.get("type", "")),
+            "payload": payload,
+            "via": via,  # redis=走了 Redis Pub/Sub；bus=进程内 PushBus 降级
+        })
+
     def publish_notify(self, uid: str, payload: dict) -> bool:
         """发布用户通知事件。True=已走 Redis MQ；False=无 Redis，需调用方进程内降级。"""
         if not self._r:
@@ -292,6 +309,7 @@ class Store:
                 self.NOTIFY_CHANNEL.format(uid=uid),
                 json.dumps(payload, ensure_ascii=False),
             )
+            self._record_notify(uid, payload, "redis")
             return True
         except Exception:
             return False
@@ -303,13 +321,15 @@ class Store:
                 from scheduler import push_bus
 
                 push_bus.publish(uid, payload)
+                self._record_notify(uid, payload, "bus")
             except Exception:
                 pass
 
-    def subscribe_bridge(self, on_message) -> object | None:
-        """MQ 桥接：订阅 llmwork:notify:* 并回调 on_message(uid, payload)。
+    def subscribe_bridge(self) -> object | None:
+        """MQ 桥接：订阅 llmwork:notify:* 的 Pub/Sub 对象。
 
-        返回 pubsub 对象（调用方负责在后台线程 run；无 Redis 返回 None）。
+        返回 pubsub 对象（调用方负责在后台线程 run 并自行解析 uid/payload
+        投递给 push_bus；无 Redis 返回 None）。
         """
         if not self._r:
             return None
