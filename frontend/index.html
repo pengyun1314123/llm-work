@@ -41,7 +41,30 @@
   .msg.assistant .avatar{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff}
   .bubble{padding:10px 14px;border-radius:10px;line-height:1.7;white-space:pre-wrap;word-break:break-word}
   .msg.user .bubble{background:var(--user)}
-  .msg.assistant .bubble{background:var(--panel2)}
+  .msg.assistant .bubble{background:var(--panel2);white-space:normal}
+  /* markdown 渲染样式 */
+  .md{line-height:1.7;word-break:break-word}
+  .md p{margin:0 0 8px}
+  .md p:last-child{margin-bottom:0}
+  .md h2,.md h3,.md h4,.md h5,.md h6{margin:12px 0 6px;line-height:1.4;font-weight:600}
+  .md h2{font-size:16px}.md h3{font-size:15px}.md h4,.md h5,.md h6{font-size:14px}
+  .md ul,.md ol{margin:4px 0 8px;padding-left:22px}
+  .md li{margin:2px 0}
+  .md li>p{margin:2px 0}
+  .md code{background:rgba(127,127,127,.18);padding:1px 5px;border-radius:4px;font-size:12.5px;font-family:ui-monospace,Menlo,Consolas,monospace}
+  .md-code{margin:8px 0;border-radius:8px;overflow:hidden;border:1px solid rgba(127,127,127,.25);background:rgba(10,14,22,.88)}
+  .md-lang{display:block;font-size:10px;color:#9fb3c8;padding:6px 10px 0;text-transform:uppercase;letter-spacing:.6px}
+  .md-code pre{margin:0;padding:8px 10px;overflow-x:auto}
+  .md-code code{background:none;padding:0;color:#d8e4f0;font-size:12.5px;white-space:pre}
+  .md blockquote{margin:6px 0;padding:4px 12px;border-left:3px solid var(--accent);background:rgba(127,127,127,.08);border-radius:0 6px 6px 0;color:var(--muted)}
+  .md blockquote p{margin:2px 0}
+  .md table{border-collapse:collapse;margin:8px 0;font-size:13px;width:100%}
+  .md th,.md td{border:1px solid rgba(127,127,127,.3);padding:4px 8px;text-align:left}
+  .md th{background:rgba(127,127,127,.12)}
+  .md a{color:#7aa7ff;text-decoration:none}
+  .md a:hover{text-decoration:underline}
+  .md hr{border:none;border-top:1px solid rgba(127,127,127,.3);margin:10px 0}
+  .err-line{color:#ff8a8a;font-size:13px;margin:6px 0 0}
   .meta{font-size:11px;color:var(--muted);margin-bottom:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .tag{padding:2px 7px;border-radius:10px;background:rgba(91,140,255,.15);color:var(--accent)}
   .tag.tool{background:rgba(62,207,142,.13);color:var(--ok)}
@@ -327,6 +350,68 @@ async function runWorkflow(){
 }
 function el(tag, cls, text){ const e=document.createElement(tag); if(cls)e.className=cls; if(text!==undefined)e.textContent=text; return e; }
 
+// ---- 迷你 Markdown 渲染器（自包含零依赖；先整体 HTML 转义再解析，防注入）----
+function renderMD(src){
+  if(!src) return "";
+  const esc=s=>s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+  // 1) 抽取围栏代码块（转义前，保留原文）
+  const codeBlocks=[];
+  let text=src.replace(/```([^\n]*)\n?([\s\S]*?)```/g,(m,lang,code)=>{
+    codeBlocks.push({lang:lang.trim(),code:code.replace(/\n+$/,"")});
+    return "\x00B"+(codeBlocks.length-1)+"\x00";
+  });
+  // 2) 转义 + 行内代码占位
+  text=esc(text);
+  const spans=[];
+  text=text.replace(/`([^`\n]+)`/g,(m,c)=>{spans.push(c);return "\x00S"+(spans.length-1)+"\x00";});
+  // 3) 行内语法：链接 / 粗体 / 斜体
+  text=text.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>');
+  text=text.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>");
+  text=text.replace(/\*([^*\n]+)\*/g,"<em>$1</em>");
+  const preHTML=i=>{const b=codeBlocks[i];const lang=b.lang?'<span class="md-lang">'+esc(b.lang)+"</span>":"";
+    return '<div class="md-code">'+lang+'<pre><code>'+esc(b.code)+"</code></pre></div>";};
+  // 4) 块级解析：标题/列表/引用/表格/hr/段落
+  const lines=text.split("\n");
+  const out=[]; let para=[], list=null, quote=null, table=null;
+  const flushPara=()=>{ if(para.length){ out.push("<p>"+para.join("<br>")+"</p>"); para=[]; } };
+  const flushList=()=>{ if(list){ out.push("<"+list.tag+">"+list.items.map(x=>"<li>"+x+"</li>").join("")+"</"+list.tag+">"); list=null; } };
+  const flushQuote=()=>{ if(quote){ out.push("<blockquote>"+quote.join("<br>")+"</blockquote>"); quote=null; } };
+  const flushTable=()=>{ if(table){ out.push("<table><thead><tr>"+table[0].map(c=>"<th>"+c+"</th>").join("")+"</tr></thead><tbody>"
+    +table.slice(1).map(r=>"<tr>"+r.map(c=>"<td>"+c+"</td>").join("")+"</tr>").join("")+"</tbody></table>"); table=null; } };
+  const flushAll=()=>{ flushPara(); flushList(); flushQuote(); flushTable(); };
+  for(let i=0;i<lines.length;i++){
+    const L=lines[i];
+    const bm=L.trim().match(/^\x00B(\d+)\x00$/);
+    if(bm){ flushAll(); out.push(preHTML(+bm[1])); continue; }
+    const tm=L.match(/^\s*\|(.+)\|\s*$/);
+    if(tm){
+      const cells=tm[1].split("|").map(c=>c.trim());
+      const nxt=lines[i+1]||"";
+      if(!table && nxt.match(/^\s*\|?[\s:|-]+\|?\s*$/)&&nxt.includes("-")){ flushAll(); table=[cells]; i++; continue; }
+      if(table){ table.push(cells); continue; }
+    }
+    if(table) flushTable();
+    if(/^\s*&gt;\s?/.test(L)){ flushPara(); flushList(); (quote=quote||[]).push(L.replace(/^\s*&gt;\s?/,"")); continue; }
+    if(quote) flushQuote();
+    const h=L.match(/^(#{1,5})\s+(.*)$/);
+    if(h){ flushAll(); const lv=Math.min(h[1].length+1,6); out.push("<h"+lv+">"+h[2]+"</h"+lv+">"); continue; }
+    if(/^\s*(-{3,}|\*{3,})\s*$/.test(L)){ flushAll(); out.push("<hr>"); continue; }
+    const ul=L.match(/^\s*[-*]\s+(.*)$/);
+    const ol=L.match(/^\s*\d+[.、)]\s+(.*)$/);
+    if(ul||ol){ flushPara(); flushQuote(); const tag=ul?"ul":"ol";
+      if(!list||list.tag!==tag){ flushList(); list={tag,items:[]}; }
+      list.items.push((ul||ol)[1]); continue; }
+    if(!L.trim()){ flushAll(); continue; }
+    para.push(L);
+  }
+  flushAll();
+  let html=out.join("");
+  // 5) 还原行内代码 / 行内位置出现的代码块占位
+  html=html.replace(/\x00S(\d+)\x00/g,(m,n)=>"<code>"+spans[+n]+"</code>");
+  html=html.replace(/\x00B(\d+)\x00/g,(m,n)=>preHTML(+n));
+  return html;
+}
+
 async function checkHealth(){
   try{
     const r = await fetch(API+"/api/health"); const j = await r.json();
@@ -378,10 +463,13 @@ function addAssistantMsg(text,scroll=true){
   const w=el("div","msg assistant"); w.appendChild(el("div","avatar","◈"));
   const body=el("div"); const meta=el("div","meta");
   const reason=el("div","reason"); reason.style.display="none";
-  const bubble=el("div","bubble",text);
+  const bubble=el("div","bubble");
+  const mdEl=el("div","md");                 // markdown 文本层
+  if(text) mdEl.innerHTML=renderMD(text);
+  bubble.appendChild(mdEl);                  // 工具卡等追加在 mdEl 之后
   body.appendChild(meta); body.appendChild(reason); body.appendChild(bubble);
   w.appendChild(body); document.getElementById("messages").appendChild(w);
-  currentAssistantEl={meta,reason,bubble,text:""}; if(scroll)scrollBottom(); return w;
+  currentAssistantEl={meta,reason,bubble,mdEl,text:""}; if(scroll)scrollBottom(); return w;
 }
 function scrollBottom(){ const m=document.getElementById("messages"); m.scrollTop=m.scrollHeight; }
 
@@ -395,7 +483,7 @@ function handleEvent(e){
   }
   else if(t==="CUSTOM" && e.name==="agent"){ /* chip 已由 intent 更新 */ }
   else if(t==="TEXT_MESSAGE_CONTENT"){
-    if(currentAssistantEl){ currentAssistantEl.text+=e.delta; currentAssistantEl.bubble.textContent=currentAssistantEl.text; scrollBottom(); }
+    if(currentAssistantEl){ currentAssistantEl.text+=e.delta; currentAssistantEl.mdEl.innerHTML=renderMD(currentAssistantEl.text); scrollBottom(); }
   }
   else if(t==="TOOL_CALL_START"){
     if(currentAssistantEl){ const c=el("div","toolcard"); c.id="tool-"+e.toolCallId;
@@ -433,7 +521,7 @@ function handleEvent(e){
       currentAssistantEl.bubble.appendChild(box); scrollBottom(); }
   }
   else if(t==="RUN_ERROR"){
-    if(currentAssistantEl){ currentAssistantEl.bubble.textContent+="\n\n⚠️ 错误："+e.message; }
+    if(currentAssistantEl){ const p=el("p","err-line","⚠️ 错误："+e.message); currentAssistantEl.mdEl.appendChild(p); }
   }
 }
 
@@ -491,7 +579,7 @@ async function send(){
   busy=true; document.getElementById("sendBtn").disabled=true; input.value="";
   if(!currentThread){ currentThread="thread-"+Math.random().toString(16).slice(2,10); loadThreads(); }
   addUserMsg(text); addAssistantMsg("");
-  currentAssistantEl.text=""; currentAssistantEl.bubble.textContent="";
+  currentAssistantEl.text=""; currentAssistantEl.mdEl.innerHTML="";
   const typing=el("div","typing","正在思考…"); currentAssistantEl.bubble.appendChild(typing);
 
   const provider=document.getElementById("providerSel").value;
@@ -541,7 +629,7 @@ async function send(){
       }
     }
   }catch(e){
-    if(currentAssistantEl)currentAssistantEl.bubble.textContent+="\n\n⚠️ 连接失败："+e.message+"（请确认已运行 ./start.sh）";
+    if(currentAssistantEl){ const p=el("p","err-line","⚠️ 连接失败："+e.message+"（请确认已运行 ./start.sh）"); currentAssistantEl.mdEl.appendChild(p); }
   }finally{
     busy=false; document.getElementById("sendBtn").disabled=false; input.focus();
     if(pendingImage){ pendingImage=null; document.getElementById("imgPreview").style.display="none"; document.getElementById("imgInput").value=""; }
