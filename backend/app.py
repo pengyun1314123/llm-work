@@ -526,13 +526,23 @@ async def chat(req: ChatRequest, request: Request, user: User = Depends(current_
                 memories = []
 
             async def memory_writer(uid, user_msg, assistant_msg):
+                """业内标准写入管线（三层）：
+                ① 廉价启发式闸门（瞬时，零成本）→ ② mem0 LLM 语义抽取
+                （ADD/UPDATE/DELETE/NOOP，去重+过时覆盖）→ ③ 后台异步写入
+                （不阻塞 RUN_FINISHED，写入延迟由用户无感知地承担）。"""
+                from memory import is_worth_memorizing, add_conversation
+                if not is_worth_memorizing(user_msg, assistant_msg):
+                    return 0
                 def _write():
                     try:
-                        add_fact(uid, f"用户说：{user_msg}。助理回应：{assistant_msg[:200]}")
+                        add_conversation(uid, user_msg, assistant_msg)
+                        log.info("长期记忆写入 user=%s msg_len=%d", uid, len(user_msg))
                         return 1
-                    except Exception:
+                    except Exception as e:
+                        log.warning("长期记忆写入失败（不影响回复）user=%s: %s", uid, e)
                         return 0
-                return await asyncio.to_thread(_write)
+                asyncio.create_task(asyncio.to_thread(_write))
+                return 1  # 已调度（异步执行）
 
             async for event in run_agent(
                 user_message=req.message,

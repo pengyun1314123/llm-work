@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from datetime import datetime
@@ -34,6 +35,8 @@ DEFAULT_SCORE = 0.5        # 新记忆初始权重
 SEED_SCORE = 0.8           # 种子记忆初始权重
 BOOST_PER_USE = 0.15       # 每次被检索使用 +0.15（强化）
 SCORE_CAP = 2.0            # 权重上限
+MAX_MEMORIES_PER_USER = 200  # 单用户记忆总量上限（超出按权重淘汰最低分，业内容量控制）
+MEM_INJECT_MAX_CHARS = 120   # 注入 prompt 时单条记忆截断长度（控制上下文膨胀）
 
 # ---- 各账号的初始化种子记忆（合理画像，infer=False 直存不走 LLM 抽取）----
 _SEED_MEMORIES: dict[str, list[str]] = {
@@ -110,6 +113,16 @@ def _build_config() -> dict:
                 "openai_base_url": "https://open.bigmodel.cn/api/paas/v4",
             },
         },
+        # 业内标准（mem0 custom_instructions）：抽取只留"关于用户的稳定事实"，
+        # 忽略问答流水账 / 临时任务 / 助理的回答内容 / 知识库检索结果（那些不该进长期记忆）
+        "custom_instructions": (
+            "只抽取关于用户本人的稳定、可长期复用的事实（身份、角色、偏好、"
+            "工作习惯、项目归属、明确让助手记住的要求）。以下内容一律不要抽取："
+            "① 本次问答的过程记录（如'用户问了X，助手回答了Y'）；"
+            "② 助理回答中的知识/方案/代码内容；③ 从知识库或文档检索到的内容"
+            "（它们已在知识库中，不应重复记忆）；④ 寒暄、感谢、纯计算等一次性对话。"
+            "没有值得抽取的内容时输出空列表。抽取条目应为简短的第三人称陈述句（不超过 60 字）。"
+        ),
         "version": "v1.1",
     }
 
@@ -166,6 +179,57 @@ def add_fact(user_id: str, text: str, metadata: dict | None = None) -> dict:
         user_id=user_id,
         metadata=meta,
     )
+
+
+def add_conversation(user_id: str, user_msg: str, assistant_msg: str) -> dict:
+    """会话写入（业内标准 mem0 用法）：user/assistant 双角色消息交给抽取器。
+
+    infer=True（默认）→ mem0 用 LLM 做语义决策：ADD 新事实 / UPDATE 已有事实 /
+    DELETE 过时事实 / NOOP 忽略——去重与过时覆盖在此完成，且抽取出的条目
+    是简短事实摘要而非原始回复（配合 custom_instructions 过滤流水账）。
+    """
+    return get_memory().add(
+        messages=[
+            {"role": "user", "content": user_msg},
+            {"role": "assistant", "content": assistant_msg[:400]},  # 只作抽取上下文，防长回答撑爆
+        ],
+        user_id=user_id,
+        metadata={"score": DEFAULT_SCORE, "use_count": 0, "last_used": None},
+    )
+
+
+# ---- 写入闸门（业内标准：不是每轮都值得写，先廉价过滤再交给 LLM 语义判断）----
+
+_GREETING_RE = re.compile(
+    r"^(你好|您好|hi|hello|hey|哈喽|嗨|在吗|谢谢|多谢|thanks|thank you|"
+    r"再见|拜拜|bye|好的|ok|okay|嗯|哦|收到|辛苦了)[!！。.~～\s]*$",
+    re.IGNORECASE,
+)
+_FORCE_RE = re.compile(r"(记住|记下来|帮我记|以后请记|remember)", re.IGNORECASE)
+
+
+def is_worth_memorizing(user_msg: str, assistant_msg: str) -> bool:
+    """廉价启发式闸门：过滤明显不值得写入的轮次。
+
+    业内权衡（LangMem/Letta 的 hot path vs background 思路）：
+    - 显式要求（"记住X"）→ 强制写入；
+    - 寒暄/超短消息/超短回答/纯代码回答 → 跳过（省一次 LLM 抽取调用的成本与延迟）；
+    - 其余交给 mem0 的抽取 LLM 做语义决策（NOOP），两层闸门配合。
+    """
+    u = (user_msg or "").strip()
+    a = (assistant_msg or "").strip()
+    if _FORCE_RE.search(u):
+        return True
+    if len(u) < 6 or _GREETING_RE.match(u):
+        return False
+    if len(a) < 40:
+        return False
+    # 纯代码回答（代码块占比过高）不进长期记忆——代码在会话历史里就有
+    if "```" in a:
+        code_len = sum(len(seg) for seg in a.split("```")[1::2])
+        if code_len > len(a) * 0.6:
+            return False
+    return True
 
 
 def _owned(results, user_id: str) -> list[dict]:
@@ -266,8 +330,35 @@ def decay_and_forget(user_id: str | None = None) -> dict:
                 client.delete(collection_name=_collection(), points_selector=to_delete)
             except Exception:
                 forgotten = 0
-        stats[uid] = {"decayed": decayed, "forgotten": forgotten}
+        # 容量控制：超出总量上限时按权重淘汰最低分记忆
+        try:
+            pruned = prune_over_cap(uid)
+        except Exception:
+            pruned = 0
+        stats[uid] = {"decayed": decayed, "forgotten": forgotten, "pruned": pruned}
     return stats
+
+
+# ---- 容量控制：单用户记忆总量上限（业内标准：超出按权重淘汰）----
+
+def prune_over_cap(user_id: str) -> int:
+    """超过 MAX_MEMORIES_PER_USER 时，删除权重最低的非种子记忆。返回删除条数。"""
+    points = _scroll_points(user_id)
+    if len(points) <= MAX_MEMORIES_PER_USER:
+        return 0
+    ranked = sorted(
+        points,
+        key=lambda p: (bool((p.payload or {}).get("seed")), float((p.payload or {}).get("score", DEFAULT_SCORE))),
+    )  # 非种子在前、权重低的在前
+    to_delete = [p.id for p in ranked[: len(points) - MAX_MEMORIES_PER_USER]]
+    client = _qdrant()
+    if not client or not to_delete:
+        return 0
+    try:
+        client.delete(collection_name=_collection(), points_selector=to_delete)
+        return len(to_delete)
+    except Exception:
+        return 0
 
 
 # ---- 检索 / 列出（带强化副作用）----
@@ -282,7 +373,11 @@ def search_facts(user_id: str, query: str, top_k: int = 5) -> list[str]:
         reinforce(user_id, ids)
     except Exception:
         pass
-    return [r.get("memory") or r.get("data") for r in owned]
+    # 注入截断：单条超长记忆截断，控制注入块的上下文体积
+    return [
+        (r.get("memory") or r.get("data") or "")[:MEM_INJECT_MAX_CHARS]
+        for r in owned
+    ]
 
 
 def all_facts(user_id: str) -> list[str]:
