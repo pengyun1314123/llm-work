@@ -6,20 +6,44 @@
 from __future__ import annotations
 
 import os
+import json
 import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from config import PROVIDERS, agent_catalog
-from events import SSEEncoder
+from events import SSEEncoder, run_error
 from gateway import GatewayError, chat_once, provider_ready
 from orchestrator import run_agent, submit_confirmation
+from memory import search_facts, all_facts, add_fact
+from auth import authenticate, issue_token, user_from_header, User
+from observability import list_traces, get_trace
+from a2a import card_document
+from resume import RunStore
+from routing_policy import cost_summary
+import rag
+import scheduler
+import plugins
+import workflows
+import asyncio
+
+# 用 FastAPI 的 Header 依赖解析 Bearer token
+from fastapi import Header, Depends
+
+
+def current_user(authorization: str | None = Header(default=None)) -> User:
+    u = user_from_header(authorization)
+    return u or User("anonymous", "anonymous")
+
+
+def scoped_thread_id(user_id: str, thread_id: str) -> str:
+    return f"{user_id}::{thread_id}"
 
 
 # ---- 内存会话存储（演示用；生产可换 Redis）----
@@ -31,6 +55,7 @@ class Thread:
 
 
 _threads: dict[str, Thread] = {}
+_run_store = RunStore()
 
 
 @asynccontextmanager
@@ -49,7 +74,12 @@ async def lifespan(app: FastAPI):
                         break
         except OSError:
             pass
-    yield
+    # 启动定时任务调度器
+    scheduler.start_scheduler()
+    try:
+        yield
+    finally:
+        scheduler.stop_scheduler()
 
 
 app = FastAPI(title="llm-work Agent Assistant", version="0.1.0", lifespan=lifespan)
@@ -67,6 +97,16 @@ class ChatRequest(BaseModel):
     threadId: str | None = None
     provider: str | None = None
     model: str | None = None
+    userId: str = "anonymous"
+    runId: str | None = None  # 断点续传：传入已有 runId 从 Last-Event-ID 之后回放
+    autoModel: bool = False  # 智能选模：按复杂度自动选 provider/model
+    image: str | None = None  # 多模态：base64 图片（data URL 或纯 base64）
+
+
+class MemoryRequest(BaseModel):
+    userId: str = "anonymous"
+    text: str = ""
+    query: str = ""
 
 
 class ConfirmRequest(BaseModel):
@@ -75,14 +115,82 @@ class ConfirmRequest(BaseModel):
     approved: bool
 
 
+class RAGIngestRequest(BaseModel):
+    text: str
+    title: str = ""
+
+
+class ScheduleRequest(BaseModel):
+    name: str = "定时任务"
+    prompt: str
+    kind: str = "interval"  # interval | daily
+    interval_s: int = 60
+    daily_hhmm: str = "09:00"
+
+
+class WorkflowRequest(BaseModel):
+    name: str = "未命名工作流"
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    input: str = ""
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str = ""
+
+
+@app.post("/api/login")
+async def login(req: LoginRequest):
+    user = authenticate(req.username, req.password)
+    if not user:
+        raise HTTPException(401, "invalid credentials")
+    return {"token": issue_token(user), "userId": user.id, "name": user.name}
+
+
+@app.get("/api/me")
+async def me(user: User = Depends(current_user)):
+    return {"userId": user.id, "name": user.name, "authenticated": user.id != "anonymous"}
+
+
+@app.get("/api/traces")
+async def traces(limit: int = 50, user: User = Depends(current_user)):
+    items = list_traces(limit)
+    # 非管理员只看自己的 trace
+    if user.id != "anonymous":
+        items = [t for t in items if t.get("attributes", {}).get("user_id", user.id) == user.id]
+    return {"traces": items}
+
+
+@app.get("/api/traces/{trace_id}")
+async def trace_detail(trace_id: str):
+    t = get_trace(trace_id)
+    if not t:
+        raise HTTPException(404, "trace not found")
+    return t
+
+
 @app.get("/api/health")
 async def health():
     return {"status": "ok", "providers": {n: provider_ready(p) for n, p in PROVIDERS.items()}}
 
 
+@app.get("/api/cost")
+async def cost(limit: int = 1000):
+    """成本看板（估算）：总 spend、按模型拆分、调用次数。"""
+    return cost_summary(limit)
+
+
 @app.get("/api/agents")
 async def agents():
     return {"agents": agent_catalog()}
+
+
+@app.get("/.well-known/agent.json")
+@app.get("/api/agent-cards")
+async def agent_cards():
+    """A2A Agent Card 能力发现文档。"""
+    return card_document()
 
 
 @app.get("/api/providers")
@@ -98,59 +206,335 @@ async def providers():
 
 
 @app.get("/api/threads")
-async def list_threads():
+async def list_threads(user: User = Depends(current_user)):
+    prefix = f"{user.id}::"
     return {
         "threads": [
-            {"id": t.id, "createdAt": t.created_at, "messageCount": len(t.messages)}
-            for t in sorted(_threads.values(), key=lambda x: -x.created_at)
+            {"id": t.id.removeprefix(prefix), "createdAt": t.created_at, "messageCount": len(t.messages)}
+            for key, t in sorted(_threads.items(), key=lambda x: -x[1].created_at)
+            if key.startswith(prefix)
         ]
     }
 
 
 @app.get("/api/threads/{thread_id}")
-async def get_thread(thread_id: str):
-    t = _threads.get(thread_id)
+async def get_thread(thread_id: str, user: User = Depends(current_user)):
+    key = scoped_thread_id(user.id, thread_id)
+    t = _threads.get(key)
     if not t:
         raise HTTPException(404, "thread not found")
-    return {"id": t.id, "messages": t.messages}
+    return {"id": thread_id, "messages": t.messages}
 
 
 @app.delete("/api/threads/{thread_id}")
-async def delete_thread(thread_id: str):
-    _threads.pop(thread_id, None)
+async def delete_thread(thread_id: str, user: User = Depends(current_user)):
+    _threads.pop(scoped_thread_id(user.id, thread_id), None)
     return {"ok": True}
 
 
 @app.post("/api/chat")
-async def chat(req: ChatRequest):
-    """SSE 事件流：AG-UI 风格。"""
-    thread_id = req.threadId or "thread-" + uuid.uuid4().hex[:12]
+async def chat(req: ChatRequest, request: Request, user: User = Depends(current_user)):
+    """SSE 事件流：AG-UI 风格 + 可断点续传。
+
+    - 首次请求：后台任务执行 Agent，事件写入 RunBuffer，边执行边回放。
+    - 续传请求（带 runId + Last-Event-ID）：直接回放缓冲区中 seq 之后的事件，
+      不重跑 Agent（避免重复调用模型/工具）。
+    user_id 以 token 为准，防止越权。
+    """
+    user_id = user.id
+    raw_thread = req.threadId or "thread-" + uuid.uuid4().hex[:12]
+    thread_id = scoped_thread_id(user_id, raw_thread)
     thread = _threads.setdefault(thread_id, Thread(id=thread_id))
+
+    # 续传分支：runId 已存在 → 只回放，不重跑
+    if req.runId and req.runId in _run_store:
+        buf = _run_store.get(req.runId)
+        if buf.owner != user_id:
+            raise HTTPException(403, "run belongs to another user")
+        last_seq = request.headers.get("last-event-id", "0")
+        try:
+            last_seq = int(last_seq)
+        except ValueError:
+            last_seq = 0
+
+        async def replay():
+            cursor = last_seq
+            while True:
+                async with buf.cond:
+                    pending = buf.since(cursor)
+                    if not pending and buf.done:
+                        break
+                    if not pending:
+                        await buf.cond.wait()
+                        continue
+                for e in pending:
+                    cursor = e.seq
+                    yield e.frame
+            yield SSEEncoder.done()
+
+        return StreamingResponse(
+            replay(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+        )
+
+    # 新 run：建立缓冲区，后台执行 Agent
+    run_id = req.runId or "run-" + uuid.uuid4().hex[:12]
+    buf = _run_store.create(run_id, owner=user_id)
     history = list(thread.messages)
 
-    async def event_source():
+    async def produce():
+        """后台执行：Agent 事件写入缓冲区，执行完标记 done。"""
         assistant_text = ""
-        async for event in run_agent(
-            user_message=req.message,
-            history=history,
-            thread_id=thread_id,
-            provider=req.provider,
-            model=req.model,
-        ):
-            yield SSEEncoder.encode(event)
-            if event.type == "TEXT_MESSAGE_CONTENT":
-                assistant_text += event.raw_event.get("delta", "")
-            if event.type == "RUN_FINISHED":
-                thread.messages.append({"role": "user", "content": req.message})
-                if assistant_text:
-                    thread.messages.append({"role": "assistant", "content": assistant_text})
-        yield SSEEncoder.done()
+        try:
+            # 加载长期记忆（阻塞调用丢线程池）
+            try:
+                memories = await asyncio.to_thread(search_facts, user_id, req.message, 5)
+            except Exception:
+                memories = []
+
+            async def memory_writer(uid, user_msg, assistant_msg):
+                def _write():
+                    try:
+                        add_fact(uid, f"用户说：{user_msg}。助理回应：{assistant_msg[:200]}")
+                        return 1
+                    except Exception:
+                        return 0
+                return await asyncio.to_thread(_write)
+
+            async for event in run_agent(
+                user_message=req.message,
+                history=history,
+                thread_id=thread_id,
+                provider=req.provider,
+                model=req.model,
+                user_id=user_id,
+                memories=memories,
+                on_memory_write=memory_writer,
+                run_id=run_id,
+                auto_model=req.autoModel,
+                image=req.image,
+            ):
+                async with buf.cond:
+                    buf.append(SSEEncoder.encode(event))
+                    buf.cond.notify_all()
+                if event.type == "TEXT_MESSAGE_CONTENT":
+                    assistant_text += event.raw_event.get("delta", "")
+                if event.type == "RUN_FINISHED":
+                    thread.messages.append({"role": "user", "content": req.message})
+                    if assistant_text:
+                        thread.messages.append({"role": "assistant", "content": assistant_text})
+        except Exception as e:
+            err = SSEEncoder.encode(run_error(thread_id, run_id, str(e)))
+            async with buf.cond:
+                buf.append(err)
+                buf.cond.notify_all()
+        finally:
+            async with buf.cond:
+                buf.mark_done()
+                buf.cond.notify_all()
+
+    task = asyncio.create_task(produce())
+
+    async def stream():
+        cursor = 0
+        try:
+            while True:
+                async with buf.cond:
+                    pending = buf.since(cursor)
+                    if not pending and buf.done:
+                        break
+                    if not pending:
+                        await buf.cond.wait()
+                        continue
+                for e in pending:
+                    cursor = e.seq
+                    yield e.frame
+            yield SSEEncoder.done()
+        finally:
+            # 客户端断开时不要取消后台 Agent：让它继续跑完并把结果留在缓冲里，
+            # 这样用户凭 runId 重连就能续传。仅移除本地任务引用。
+            pass
+
+    # 持有任务引用，防止被 GC
+    task.add_done_callback(lambda t: None)
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+            "X-Run-Id": run_id,
+        },
+    )
+
+
+@app.get("/api/memory")
+async def get_memory_facts(user: User = Depends(current_user)):
+    try:
+        facts = await asyncio.to_thread(all_facts, user.id)
+        return {"userId": user.id, "facts": facts}
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.post("/api/memory/add")
+async def add_memory_fact(req: MemoryRequest, user: User = Depends(current_user)):
+    try:
+        await asyncio.to_thread(add_fact, user.id, req.text)
+        return {"ok": True, "userId": user.id}
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.post("/api/memory/search")
+async def search_memory(req: MemoryRequest, user: User = Depends(current_user)):
+    try:
+        facts = await asyncio.to_thread(search_facts, user.id, req.query, 5)
+        return {"userId": user.id, "facts": facts}
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.post("/api/rag/ingest")
+async def rag_ingest(req: RAGIngestRequest, user: User = Depends(current_user)):
+    """把文档写入当前用户的私有知识库。"""
+    try:
+        result = await asyncio.to_thread(rag.ingest, user.id, req.text, req.title)
+        return result
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.post("/api/rag/search")
+async def rag_search_api(req: MemoryRequest, user: User = Depends(current_user)):
+    """检索当前用户的私有知识库。"""
+    try:
+        hits = await asyncio.to_thread(rag.search, user.id, req.query, 5)
+        return {"userId": user.id, "hits": hits}
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.get("/api/rag/stats")
+async def rag_stats(user: User = Depends(current_user)):
+    try:
+        return await asyncio.to_thread(rag.stats, user.id)
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.get("/api/events")
+async def events(user: User = Depends(current_user)):
+    """主动消息推送通道（SSE）：定时任务到点执行后往这里推。"""
+    q = scheduler.push_bus.subscribe(user.id)
+
+    async def gen():
+        try:
+            yield SSEEncoder.comment("connected")
+            while True:
+                try:
+                    payload = await asyncio.wait_for(q.get(), timeout=15)
+                    yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+                except asyncio.TimeoutError:
+                    yield SSEEncoder.comment("ping")
+        finally:
+            scheduler.push_bus.unsubscribe(user.id, q)
 
     return StreamingResponse(
-        event_source(),
-        media_type="text/event-stream",
+        gen(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
     )
+
+
+@app.get("/api/schedules")
+async def list_schedules(user: User = Depends(current_user)):
+    return {"schedules": scheduler.list_schedules(user.id)}
+
+
+@app.post("/api/schedules")
+async def add_schedule(req: ScheduleRequest, user: User = Depends(current_user)):
+    s = scheduler.add(req.model_dump(), user.id)
+    return {"ok": True, "schedule": s.__dict__}
+
+
+@app.post("/api/schedules/{sched_id}/toggle")
+async def toggle_schedule(sched_id: str, user: User = Depends(current_user)):
+    s = scheduler.toggle(sched_id, user.id)
+    if not s:
+        raise HTTPException(404, "schedule not found")
+    return {"ok": True, "schedule": s}
+
+
+@app.delete("/api/schedules/{sched_id}")
+async def delete_schedule(sched_id: str, user: User = Depends(current_user)):
+    if not scheduler.remove(sched_id, user.id):
+        raise HTTPException(404, "schedule not found")
+    return {"ok": True}
+
+
+# ---- 插件市场 ----
+@app.get("/api/plugins")
+async def plugin_catalog(user: User = Depends(current_user)):
+    return {"plugins": plugins.catalog(user.id)}
+
+
+@app.post("/api/plugins/{plugin_id}/toggle")
+async def plugin_toggle(plugin_id: str, user: User = Depends(current_user)):
+    result = plugins.toggle(user.id, plugin_id)
+    if not result:
+        raise HTTPException(404, "plugin not found")
+    return {"ok": True, **result}
+
+
+# ---- 可视化编排（工作流）----
+@app.get("/api/workflows")
+async def workflow_list(user: User = Depends(current_user)):
+    return {"workflows": workflows.list_workflows(user.id)}
+
+
+@app.post("/api/workflows")
+async def workflow_create(req: WorkflowRequest, user: User = Depends(current_user)):
+    wf = workflows.create(user.id, req.model_dump())
+    ok, msg = workflows.validate(wf)
+    return {"ok": ok, "message": msg, "workflow": wf}
+
+
+@app.delete("/api/workflows/{wf_id}")
+async def workflow_delete(wf_id: str, user: User = Depends(current_user)):
+    if not workflows.delete(wf_id, user.id):
+        raise HTTPException(404, "workflow not found")
+    return {"ok": True}
+
+
+@app.post("/api/workflows/{wf_id}/run")
+async def workflow_run(wf_id: str, user: User = Depends(current_user)):
+    """执行工作流：按拓扑序依次跑各节点 Agent，输出作为下一节点输入。"""
+    wf = workflows.get(wf_id, user.id)
+    if not wf:
+        raise HTTPException(404, "workflow not found")
+    ok, msg = workflows.validate(wf)
+    if not ok:
+        return JSONResponse(status_code=400, content={"error": msg})
+
+    results = []
+    carry = wf.get("input", "")
+    for node in workflows.execution_order(wf):
+        agent_id = node.get("agent_id")
+        prompt = f"{node.get('label', agent_id)}：{carry}" if carry else (node.get("label") or carry)
+        text = ""
+        async for ev in run_agent(
+            user_message=prompt or "请开始",
+            history=[], user_id=user.id,
+            force_agent_id=agent_id,
+            thread_id=f"wf::{wf_id}",
+        ):
+            if ev.type == "TEXT_MESSAGE_CONTENT":
+                text += ev.raw_event.get("delta", "")
+        results.append({"node": node.get("id"), "agent_id": agent_id, "output": text[:800]})
+        carry = text[:1500]
+    return {"ok": True, "workflow_id": wf_id, "steps": results, "final": carry}
 
 
 @app.post("/api/confirm")

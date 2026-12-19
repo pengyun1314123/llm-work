@@ -221,3 +221,25 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ===== llm-work 本地私有数据 / 临时文件（不进仓库） =====
+# 工作记忆与会话数据（本地私有）
+.workbuddy/
+
+# 运行时数据：记忆向量库、RAG 向量库、trace 日志
+backend/.mem0_data/
+backend/.rag_data/
+backend/.traces/
+
+# 通用临时 / 备份 / 编辑器交换文件
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -23,6 +23,15 @@ TOOL_DEFS: dict[str, dict] = {
         "description": "获取当前日期和时间（本机时区）。",
         "parameters": {"type": "object", "properties": {}, "required": []},
     },
+    "run_python": {
+        "name": "run_python",
+        "description": "在安全沙箱中执行 Python 代码并捕获输出。仅支持纯计算与内置函数，禁止文件/网络/import。用于验证算法、数据处理。",
+        "parameters": {
+            "type": "object",
+            "properties": {"code": {"type": "string", "description": "要执行的 Python 代码"}},
+            "required": ["code"],
+        },
+    },
     "web_search": {
         "name": "web_search",
         "description": "联网搜索最新信息。这是模拟工具，返回占位结果（演示人工确认流程）。",
@@ -62,6 +71,13 @@ def execute(name: str, arguments: dict) -> str:
             return f"计算失败：{e}"
     if name == "get_time":
         return datetime.now().strftime("当前时间：%Y-%m-%d %H:%M:%S")
+    if name == "run_python":
+        from sandbox import run as sandbox_run, SandboxError
+        code = arguments.get("code", "")
+        try:
+            return "执行结果：\n" + sandbox_run(code)
+        except SandboxError as e:
+            return f"沙箱安全拦截：{e}"
     if name == "web_search":
         return f"[模拟搜索] 关于「{arguments.get('query', '')}」：演示环境未接入真实搜索，正式部署可接入联网搜索服务。"
     return f"未知工具：{name}"

@@ -75,6 +75,12 @@ async def chat_stream(
                     chunk = json.loads(data)
                 except json.JSONDecodeError:
                     continue
+                # 末尾 usage 块（choices 为空、带 usage）—— token 统计
+                usage = chunk.get("usage")
+                if usage and not chunk.get("choices"):
+                    yield {"kind": "usage", "usage": usage}
+                    continue
+
                 choice = (chunk.get("choices") or [{}])[0]
                 delta = choice.get("delta") or {}
                 finish = choice.get("finish_reason")

@@ -1,20 +1,29 @@
 # llm-work
 
-多模型接入 + 内置多种 Agent + 对话框交互的全能助理。当前为 **S0–S1 可运行闭环**：
-意图路由 → Agent 执行 → 工具调用 → 人工确认，全程 AG-UI 风格 SSE 事件流。
+多模型接入 + 内置多种 Agent + 对话框交互的全能助理。**S0–S5 完整可运行闭环**：
+意图路由 → Agent 执行 → 工具调用（内置/MCP/沙箱/RAG）→ 人工确认 → 多 Agent 协作 → 生成式 UI，
+全程 AG-UI 风格 SSE 事件流，支持断线续传、智能选模、成本控制、语音/图片、定时任务、插件与可视化编排。
+已具备长期记忆、JWT 多租户隔离、OpenTelemetry 可观测。**31 个测试全通过**。
 
 ## 架构
 
 ```
-浏览器 frontend/index.html ──SSE(AG-UI 事件)──> backend/app.py
+浏览器 frontend/index.html ──SSE(AG-UI 事件 + id 序号)──> backend/app.py
+                                                  │  JWT 鉴权 + 按用户隔离 + 断点续传缓冲(resume)
+        ┌─────────────────────────────────────────┼─────────────────────────────────┐
+   意图路由(intent) → Agent 编排(orchestrator) → 工具层                          观测(observability)
+        │                    │                    ├─ 内置 tools + 代码沙箱(sandbox)  └─ trace/span → JSONL
+   长期记忆(mem0+Qdrant)   A2A 委派(a2a)         ├─ MCP 外部工具(mcp_client)        成本(routing_policy)
+   RAG 知识库(rag+Qdrant)  A2UI 生成式UI(a2ui)  ├─ RAG 检索(rag)                   选模(routing_policy)
+   插件市场(plugins)      工作流编排(workflows)  └─ 人工确认(HITL)                  定时推送(scheduler)
                                                   │
-                          意图路由(intent) → Agent 编排(orchestrator) → 工具(tools)
-                                                  │
-                          模型网关(gateway) → DeepSeek / 智谱（OpenAI 兼容）
+                          模型网关(gateway) → DeepSeek / 智谱（OpenAI 兼容，含 glm-4v 视觉）
 ```
 
 - **模型无关**：所有模型调用走 `gateway.py`，厂商差异集中在网关层，不污染 Agent 层。
 - **协议先于框架**：前后端只认 AG-UI 事件，未来可把编排器换成 LangGraph/PydanticAI 而不动前端。
+- **三协议协同**：MCP 接工具、A2A 做 Agent 间委派、A2UI 生成式 UI、AG-UI 面向用户。
+- **可恢复流**：Agent 执行与 SSE 推送解耦，事件带序号写缓冲，断线凭 `Last-Event-ID` 续传不重跑。
 
 ## 快速启动
 
@@ -29,55 +38,112 @@ cd /Users/apple/Desktop/gh_work/llm-work
 > API Key 从 `~/.bash_profile` 的 `DEEPSEEKAPIKEY` / `ZAPIKEY` 自动读取（服务启动时加载），
 > 无需在代码或 .env 里写 key。key 绝不落盘到本工程。
 
-## 已实现特性（对应调研文档 P0）
+## 已实现特性（对应调研文档 P0–P2，S0–S5）
 
-| 特性 | 状态 | 位置 |
+| 特性 | 阶段 | 位置 |
 |---|---|---|
-| 多模型统一接入（DeepSeek + 智谱） | ✅ | `backend/gateway.py` |
-| 意图识别 / 路由（意图模型 + 规则降级） | ✅ | `backend/intent.py` |
-| 内置 Agent 注册中心（4 个） | ✅ | `backend/config.py` |
-| Agent 编排与工具调用 | ✅ | `backend/orchestrator.py` |
-| SSE 流式返回（AG-UI 事件） | ✅ | `backend/events.py` `backend/app.py` |
-| 人工确认（Human-in-the-loop） | ✅ | `backend/orchestrator.py` |
-| 会话与上下文管理 | ✅ | `backend/app.py`（内存，可换 Redis） |
-| 对话框 UI（流式/工具卡/确认卡/会话切换） | ✅ | `frontend/index.html` |
-| 模型连通性自测 | ✅ | `/api/test-model` |
+| 多模型统一接入（DeepSeek + 智谱） | P0/S1 | `backend/gateway.py` |
+| 意图识别 / 路由（意图模型 + 规则降级） | P0 | `backend/intent.py` |
+| 内置 Agent 注册中心（4 个 + 视觉） | P0 | `backend/config.py` |
+| Agent 编排与工具调用 | P0 | `backend/orchestrator.py` |
+| SSE 流式返回（AG-UI 事件，带序号） | P0 | `backend/events.py` `backend/app.py` |
+| 人工确认（Human-in-the-loop，含竞态修复） | P0 | `backend/orchestrator.py` |
+| 会话与上下文管理 | P0 | `backend/app.py`（内存，可换 Redis） |
+| 对话框 UI（流式/工具卡/确认卡/会话切换） | P0 | `frontend/index.html` |
+| **MCP 真实外部工具**（stdio 协议） | P1/S2 | `backend/mcp_client.py` `backend/mcp_server/tools_server.py` |
+| **长期记忆**（mem0 + 本地 Qdrant，应用侧硬隔离） | P1/S2 | `backend/memory.py` |
+| **JWT 鉴权 + 多租户隔离** | P1/S3 | `backend/auth.py` `backend/app.py` |
+| **可观测性**（OTel 语义 trace/span → JSONL） | P1/S3 | `backend/observability.py` |
+| **流式可恢复**（断线续传，不重跑 Agent） | P1/S3 | `backend/resume.py` + 前端重连 |
+| **智能选模 + 成本控制**（复杂度→模型，token/成本看板） | P1/S3 | `backend/routing_policy.py` |
+| **多 Agent 协作 A2A**（Agent Card + 委派） | P2/S4 | `backend/a2a.py` |
+| **生成式 UI A2UI**（声明式组件树） | P2/S4 | `backend/a2ui.py` + 前端渲染器 |
+| **RAG 知识库**（文档切分 + 智谱 embedding + Qdrant） | P2/S4 | `backend/rag.py` |
+| **代码沙箱**（AST 白名单 + 受限 builtins） | P2/S4 | `backend/sandbox.py` |
+| **语音输入 / 朗读**（Web Speech API） | P2/S5 | 前端 `index.html` |
+| **图片理解多模态**（glm-4v-flash） | P2/S5 | `backend/vision.py` |
+| **定时任务 / 主动触达**（interval/daily + SSE 推送） | P2/S5 | `backend/scheduler.py` |
+| **插件市场**（声明式 manifest + 启停） | P2/S5 | `backend/plugins/` `backend/plugins.py` |
+| **可视化编排**（工作流 DAG + 拓扑执行） | P2/S5 | `backend/workflows.py` + 前端编排面板 |
+| 模型连通性自测 | — | `/api/test-model` |
 
 ## 内置 Agent
 
-| id | 名称 | 工具 | 默认模型 |
-|---|---|---|---|
-| general | 通用助理 | web_search | deepseek |
-| coder | 编程助手 | run_python, web_search | deepseek |
-| writer | 写作助手 | — | zhipu |
-| analyst | 数据分析助手 | calculator | deepseek |
+| id | 名称 | 工具 | 默认模型 | 特殊能力 |
+|---|---|---|---|---|
+| general | 通用助理 | web_search + rag_search | deepseek | A2A 委派、RAG 检索 |
+| coder | 编程助手 | run_python（沙箱）+ web_search + MCP | deepseek | MCP 外部工具、代码沙箱 |
+| writer | 写作助手 | — | zhipu | — |
+| analyst | 数据分析助手 | calculator + render_ui | deepseek | A2UI 生成式 UI |
+| vision | 视觉助手 | （图片→glm-4v-flash） | zhipu | 图片理解（走 image 字段，非注册 Agent） |
 
 ## API
 
 - `GET /api/health` — 健康检查与各 provider key 就绪状态
 - `GET /api/providers` — 模型列表
-- `GET /api/agents` — Agent 目录
-- `POST /api/chat` — SSE 事件流（body: `{message, threadId?, provider?, model?}`）
+- `GET /api/agents` / `GET /api/agent-cards` / `/.well-known/agent.json` — Agent 目录 / A2A 能力发现
+- `POST /api/login` / `GET /api/me` — JWT 登录与当前用户
+- `POST /api/chat` — SSE 事件流（body: `{message, threadId?, provider?, model?, runId?, autoModel?, image?}`；
+  Header `Last-Event-ID` 断点续传；Bearer token 决定用户；响应头 `X-Run-Id`）
 - `POST /api/confirm` — 提交人工确认（body: `{runId, toolCallId, approved}`）
-- `GET/DELETE /api/threads[/:id]` — 会话管理
-- `POST /api/test-model` — 模型连通性自测（body: `{provider, model?}`）
+- `GET/DELETE /api/threads[/:id]` — 会话管理（按用户隔离）
+- `GET /api/memory` / `POST /api/memory/add` / `POST /api/memory/search` — 长期记忆
+- `GET /api/traces` / `GET /api/traces/{id}` — 可观测 trace 查询
+- `GET /api/cost` — 成本看板（估算）
+- `POST /api/rag/ingest` / `POST /api/rag/search` / `GET /api/rag/stats` — RAG 知识库
+- `GET /api/events` — 主动消息推送 SSE（定时任务触发时推送）
+- `GET/POST /api/schedules` / `POST /api/schedules/{id}/toggle` / `DELETE /api/schedules/{id}` — 定时任务
+- `GET /api/plugins` / `POST /api/plugins/{id}/toggle` — 插件市场
+- `GET/POST /api/workflows` / `DELETE /api/workflows/{id}` / `POST /api/workflows/{id}/run` — 可视化编排
+- `POST /api/test-model` — 模型连通性自测
 
 ## 测试
 
 ```bash
 cd backend
-~/.local/bin/python3.11 -m pytest tests/ -q       # 14 passed（含真实 API 端到端）
+~/.local/bin/python3.11 -m pytest tests/ -q       # 31 passed（含真实 API 端到端）
 ```
+
+## 演示入口
+
+- 前端右上角点击用户 chip 可登录（alice / bob，密码任意），验证多租户隔离。
+- **智能选模**：勾选 topbar 的"智能选模"，简单问题走 glm-4-flash、复杂问题走 deepseek-reasoner；点 💰 看成本。
+- **语音/图片**：composer 左侧 🎤 语音输入、🖼️ 上传图片走视觉模型；右侧 🔊 开启朗读。
+- **编排**：点 topbar 🧩 编排，添加节点排序、配置插件、保存并执行工作流。
+- MCP 工具由后端以 stdio 自动拉起 `mcp_server/tools_server.py`（calculate/now/echo）。
 
 ## 目录
 
 ```
-backend/     应用与测试（config/events/gateway/intent/tools/orchestrator/app）
-frontend/    交互式能力验证页面（index.html）+ 验证规划（README.md）
-docs/        开源调研、特性清单与选型建议
+backend/
+  app.py / config.py / events.py / gateway.py / intent.py / tools.py
+  orchestrator.py        编排核心（HITL / 委派 / RAG / A2UI / 多模态 / 插件注入）
+  mcp_client.py + mcp_server/tools_server.py   MCP 真工具
+  memory.py              长期记忆（mem0 + 本地 Qdrant，数据 .mem0_data/）
+  auth.py                JWT 鉴权
+  observability.py       trace/span（数据 .traces/）
+  resume.py              断点续传事件缓冲
+  routing_policy.py      智能选模 + 成本估算（数据 .traces/costs.jsonl）
+  sandbox.py             代码沙箱
+  rag.py                 RAG 知识库（数据 .rag_data/）
+  vision.py              图片理解（glm-4v-flash）
+  scheduler.py           定时任务 + 主动推送总线
+  plugins/ + plugins.py  插件市场（声明式 manifest）
+  workflows.py           可视化编排（工作流 DAG）
+  a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
+  tests/                 31 个测试
+frontend/   交互式验证页面（index.html）+ 验证规划（README.md）
+docs/       开源调研、特性清单与选型建议
 ```
 
-## 后续（S2–S4）
+## 运行时数据（均已 gitignore）
 
-接入真实工具（联网搜索/MCP）、长期记忆（Mem0）、鉴权与多租户、可观测（Langfuse）、
-多 Agent 协作（A2A）、生成式 UI（A2UI）。详见 `docs/开源调研-特性清单与选型建议.md` 第 5 节。
+`backend/.mem0_data/`（记忆）、`.rag_data/`（向量库）、`.traces/`（trace/成本/调度/插件/工作流状态）。
+临时文件与 `.workbuddy/`（工作记忆）也已排除，不会进 git。
+
+## 下一步可选增强
+
+真实联网搜索工具（替换 web_search 模拟）、Langfuse/OTLP 远程导出（trace 现落本地 JSONL）、
+resume 缓冲换 Redis Stream（现为内存）、接入真实 RAGFlow 知识库、语音 TTS 换云端高质量音色。
+详见 `docs/开源调研-特性清单与选型建议.md`。
+当前 trace / 成本 / 调度均为轻量自研实现，生产可无痛换成成熟服务。

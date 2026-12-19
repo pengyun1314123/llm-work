@@ -5,4 +5,13 @@ httpx==0.28.1
 pydantic==2.14.4
 pydantic-settings
 sse-starlette
+mem0ai==2.2.1
+a2a-sdk==1.4.1
+PyJWT
 pytest==9.2.0
+# S4–S5 新增（均为本机公共 Python 3.11 已验证版本）
+qdrant-client==1.20.1
+pypdf==7.2.0
+python-docx==1.2.0
+Pillow==13.0.0
+# 注：mcp 2.3.0 / opentelemetry 已预装；torch 2.2.2 + numpy 1.26.4 硬锁定不可动

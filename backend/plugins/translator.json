@@ -1,0 +1,10 @@
+{
+  "id": "translator",
+  "name": "翻译插件",
+  "version": "1.0.0",
+  "description": "让助理具备专业翻译能力（中英互译、润色）",
+  "author": "llm-work 内置",
+  "prompt_addon": "你是专业翻译官。翻译时保持原意、语气自然，必要时给出两种译法供选择。",
+  "tools": [],
+  "enabled_by_default": true
+}

@@ -51,6 +51,10 @@ class AgentSpec:
     system_prompt: str
     tools: list[str] = field(default_factory=list)
     preferred_provider: str = "deepseek"
+    use_mcp: bool = False  # 是否挂载 MCP Server 的外部工具
+    can_delegate: bool = False  # 是否可把子任务委派给其他 Agent（A2A）
+    use_a2ui: bool = False  # 是否可生成声明式 UI 组件（A2UI）
+    use_rag: bool = False  # 是否挂载私有知识库检索工具（RAG）
 
 
 AGENTS: dict[str, AgentSpec] = {
@@ -61,6 +65,8 @@ AGENTS: dict[str, AgentSpec] = {
         system_prompt="你是一个专业、简洁、友好的通用助理。回答准确、结构化，使用中文。",
         tools=["web_search"],
         preferred_provider="deepseek",
+        can_delegate=True,
+        use_rag=True,
     ),
     "coder": AgentSpec(
         id="coder",
@@ -72,6 +78,7 @@ AGENTS: dict[str, AgentSpec] = {
         ),
         tools=["run_python", "web_search"],
         preferred_provider="deepseek",
+        use_mcp=True,
     ),
     "writer": AgentSpec(
         id="writer",
@@ -85,9 +92,10 @@ AGENTS: dict[str, AgentSpec] = {
         id="analyst",
         name="数据分析助手",
         description="数据分析、统计计算、数字运算、公式推导",
-        system_prompt="你是数据分析师。用 Python 工具做精确计算，给出结论与过程，使用中文。",
+        system_prompt="你是数据分析师。用 Python 工具做精确计算，给出结论与过程，使用中文。展示数据时用 render_ui 生成表格/图表/指标卡。",
         tools=["calculator"],
         preferred_provider="deepseek",
+        use_a2ui=True,
     ),
 }
 
@@ -100,6 +108,9 @@ def agent_catalog() -> list[dict]:
             "description": a.description,
             "tools": a.tools,
             "preferred_provider": a.preferred_provider,
+            "use_mcp": a.use_mcp,
+            "can_delegate": a.can_delegate,
+            "use_rag": a.use_rag,
         }
         for a in AGENTS.values()
     ]

@@ -1,0 +1,10 @@
+{
+  "id": "code_reviewer",
+  "name": "代码审查插件",
+  "version": "1.0.0",
+  "description": "为编程助手增加结构化代码审查能力",
+  "author": "llm-work 内置",
+  "prompt_addon": "审查代码时，按【正确性】【性能】【安全】【可读性】四个维度逐条给出意见，并标注严重程度。",
+  "tools": [],
+  "enabled_by_default": false
+}

@@ -61,8 +61,52 @@
   textarea:focus{border-color:var(--accent)}
   .send{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:0 20px;height:44px;cursor:pointer;font-size:14px}
   .send:disabled{opacity:.5;cursor:not-allowed}
+  .iconbtn{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:10px;width:44px;height:44px;cursor:pointer;font-size:17px;flex-shrink:0}
+  .iconbtn:hover{border-color:var(--accent)} .iconbtn.recording{background:#8b2020;color:#fff;animation:pulse 1s infinite}
+  .iconbtn.off{opacity:.45}
+  @keyframes pulse{50%{opacity:.5}}
+  .img-preview{max-width:860px;margin:8px auto 0;display:flex;align-items:center;gap:10px}
+  .img-preview img{height:64px;border-radius:8px;border:1px solid var(--border)}
+  .img-preview button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;cursor:pointer;padding:4px 10px}
+  .orch-section{border:1px solid var(--border);border-radius:10px;padding:10px;margin-bottom:10px}
+  .orch-title{font-size:12px;color:var(--muted);margin-bottom:6px;font-weight:600}
+  .orch-nodes{display:flex;flex-direction:column;gap:5px}
+  .orch-node{display:flex;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:13px}
+  .orch-node .idx{color:var(--accent);font-weight:700}
+  .orch-node .sp{flex:1}
+  .orch-node button{background:none;border:0;color:var(--muted);cursor:pointer;padding:2px 6px}
+  .orch-node button:hover{color:var(--text)}
+  .orch-plugins{display:flex;flex-direction:column;gap:5px}
+  .orch-plugin{display:flex;align-items:center;gap:8px;font-size:12px}
+  .orch-plugin .sp{flex:1}
+  .orch-result{margin-top:10px;background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:10px;max-height:180px;overflow:auto;font-size:12px;white-space:pre-wrap}
+  .modal-box input,.modal-box select{width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font-family:inherit;font-size:13px}
   .hint{text-align:center;color:var(--muted);font-size:11px;margin-top:8px}
   .typing{color:var(--muted);font-size:12px}
+  .a2ui{margin:8px 0}
+  .a2ui-card{border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--panel)}
+  .a2ui-card-title{font-weight:500;margin-bottom:8px;color:var(--text)}
+  .a2ui-metric{display:inline-flex;flex-direction:column;gap:2px;border:1px solid var(--border);border-radius:8px;padding:10px 16px;margin:4px;background:var(--panel);min-width:90px}
+  .a2ui-metric-label{font-size:11px;color:var(--muted)}
+  .a2ui-metric-value{font-size:20px;font-weight:500;color:var(--accent)}
+  .a2ui-table{border-collapse:collapse;width:100%;font-size:12px;margin:6px 0}
+  .a2ui-table th,.a2ui-table td{border:1px solid var(--border);padding:6px 10px;text-align:left}
+  .a2ui-table th{background:var(--panel);color:var(--muted);font-weight:500}
+  .a2ui-bar-row{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:12px}
+  .a2ui-bar-label{width:70px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .a2ui-bar-track{flex:1;height:12px;background:var(--panel2);border-radius:6px;overflow:hidden}
+  .a2ui-bar-fill{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:6px}
+  .a2ui-bar-val{width:45px;text-align:right;color:var(--text)}
+  .modal{position:absolute;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;z-index:10}
+  .modal.show{display:flex}
+  .modal-box{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:24px;width:320px}
+  .modal-box h3{font-size:15px;font-weight:500;margin-bottom:16px}
+  .modal-box input{width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px;font-family:inherit;font-size:13px;outline:none}
+  .modal-box input:focus{border-color:var(--accent)}
+  .modal-box .row{display:flex;gap:8px;margin-top:8px}
+  .modal-box button{flex:1;padding:9px;border:0;border-radius:8px;cursor:pointer;font-size:13px}
+  .modal-box .primary{background:var(--accent);color:#fff}
+  .modal-box .ghost{background:var(--panel2);color:var(--text);border:1px solid var(--border)}
   @media(max-width:700px){.sidebar{display:none}.composer,#messages{padding-left:14px;padding-right:14px}}
 </style>
 </head>
@@ -78,6 +122,10 @@
     <h1>全能助理 · 交互式能力验证</h1>
     <span class="agent-chip" id="agentChip">未路由</span>
     <div class="controls">
+      <span class="agent-chip" id="userChip" style="cursor:pointer" onclick="toggleLogin()" title="点击登录">👤 匿名</span>
+      <span class="agent-chip" id="costChip" style="cursor:pointer" onclick="showCost()" title="查看成本看板">💰 --</span>
+      <span class="agent-chip" style="cursor:pointer" onclick="openOrchestrator()" title="可视化编排">🧩 编排</span>
+      <label class="agent-chip" style="cursor:pointer" title="按问题复杂度自动选模型"><input type="checkbox" id="autoModelChk"> 智能选模</label>
       <select id="providerSel" title="模型厂商"><option value="">自动（按 Agent）</option></select>
       <select id="modelSel" title="模型"><option value="">默认模型</option></select>
     </div>
@@ -85,16 +133,198 @@
   <div id="messages"></div>
   <div class="composer">
     <div class="composer-inner">
+      <button class="iconbtn" id="micBtn" onclick="toggleVoice()" title="语音输入">🎤</button>
+      <button class="iconbtn" onclick="document.getElementById('imgInput').click()" title="上传图片">🖼️</button>
+      <input type="file" id="imgInput" accept="image/*" style="display:none" onchange="onImagePicked(event)">
       <textarea id="input" rows="1" placeholder="输入消息… （Enter 发送，Shift+Enter 换行）"></textarea>
+      <button class="iconbtn" id="speakBtn" onclick="toggleSpeak()" title="朗读开关">🔊</button>
       <button class="send" id="sendBtn" onclick="send()">发送</button>
     </div>
-    <div class="hint">验证：流式渲染 · 意图路由 · 工具调用 · 人工确认 · 会话切换 ｜ 后端 http://127.0.0.1:8000</div>
+    <div id="imgPreview" class="img-preview" style="display:none"></div>
+    <div class="hint">验证：流式 · 意图路由 · 工具 · 确认 · 续传 · 选模 · RAG · 沙箱 · 语音/图片 ｜ 后端 http://127.0.0.1:8000</div>
+  </div>
+</div>
+<div class="modal" id="loginModal">
+  <div class="modal-box">
+    <h3>登录（多租户隔离演示）</h3>
+    <input id="loginUser" placeholder="用户名：alice 或 bob" value="alice">
+    <input id="loginPass" type="password" placeholder="密码（演示任意）" value="x">
+    <div class="row">
+      <button class="ghost" onclick="closeLogin()">取消</button>
+      <button class="primary" onclick="doLogin()">登录</button>
+    </div>
+    <div class="row"><button class="ghost" onclick="doLogout()" style="width:100%">退出登录</button></div>
+  </div>
+</div>
+<div class="modal" id="orchModal">
+  <div class="modal-box" style="max-width:560px">
+    <h3>🧩 可视化编排 + 插件市场</h3>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px">按顺序拖拽节点构成工作流，上一节点输出作为下一节点输入</div>
+    <div class="orch-section">
+      <div class="orch-title">工作流节点</div>
+      <div id="orchNodes" class="orch-nodes"></div>
+      <div class="row" style="gap:6px;margin-top:6px">
+        <select id="orchAgentSel" style="flex:1">
+          <option value="general">通用助理</option><option value="coder">编程助手</option>
+          <option value="writer">写作助手</option><option value="analyst">数据分析</option>
+        </select>
+        <input id="orchLabel" placeholder="节点名称" style="flex:1">
+        <button class="ghost" onclick="addOrchNode()">+ 添加</button>
+      </div>
+    </div>
+    <div class="orch-section">
+      <div class="orch-title">工作流输入</div>
+      <input id="orchInput" placeholder="例如：写一个关于春天的标题" style="width:100%">
+    </div>
+    <div class="orch-section">
+      <div class="orch-title">插件市场</div>
+      <div id="orchPlugins" class="orch-plugins"></div>
+    </div>
+    <div class="row">
+      <button class="ghost" onclick="closeOrch()">关闭</button>
+      <button class="ghost" onclick="saveWorkflow()">保存工作流</button>
+      <button class="primary" onclick="runWorkflow()">▶ 执行</button>
+    </div>
+    <div id="orchResult" class="orch-result" style="display:none"></div>
   </div>
 </div>
 <script>
 const API = "http://127.0.0.1:8000";
 let currentThread = null, busy = false, currentAssistantEl = null;
+let lastEventId = 0, currentRunId = null;  // 断点续传状态
+let token = localStorage.getItem("llmwork_token") || "";
+function authHeaders(){ return token ? {"Authorization":"Bearer "+token} : {}; }
+function toggleLogin(){ document.getElementById("loginModal").classList.add("show"); }
+function closeLogin(){ document.getElementById("loginModal").classList.remove("show"); }
+async function doLogin(){
+  const u=document.getElementById("loginUser").value, p=document.getElementById("loginPass").value;
+  const r=await fetch(API+"/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:u,password:p})});
+  if(r.ok){ const j=await r.json(); token=j.token; localStorage.setItem("llmwork_token",token);
+    document.getElementById("userChip").textContent="👤 "+j.name; closeLogin(); newThread(); }
+  else { alert("登录失败"); }
+}
+function doLogout(){ token=""; localStorage.removeItem("llmwork_token"); document.getElementById("userChip").textContent="👤 匿名"; closeLogin(); newThread(); }
+async function refreshUser(){
+  if(!token)return;
+  try{ const j=await (await fetch(API+"/api/me",{headers:authHeaders()})).json();
+    if(j.authenticated) document.getElementById("userChip").textContent="👤 "+j.name; }catch(e){}
+}
 
+async function showCost(){
+  try{
+    const j=await (await fetch(API+"/api/cost")).json();
+    const lines=[`总费用(估算)：¥${j.total_cny} ｜ 调用 ${j.calls} 次`];
+    Object.entries(j.by_model||{}).forEach(([k,v])=>lines.push(`${k}: ${v.calls}次, ¥${v.cost_cny}, ${v.tokens} tokens`));
+    alert(lines.join("\n"));
+  }catch(e){alert("成本看板读取失败："+e.message);}
+}
+function refreshCostChip(){
+  fetch(API+"/api/cost").then(r=>r.json()).then(j=>{
+    document.getElementById("costChip").textContent="💰 ¥"+Number(j.total_cny||0).toFixed(4);
+  }).catch(()=>{});
+}
+// ===== 语音输入 / 朗读 / 图片 =====
+let recognition=null, recording=false, speakEnabled=false, pendingImage=null;
+function toggleVoice(){
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){ alert("当前浏览器不支持语音识别（建议 Chrome/Edge）"); return; }
+  const btn=document.getElementById("micBtn");
+  if(recording){ recognition.stop(); return; }
+  recognition=new SR(); recognition.lang="zh-CN"; recognition.interimResults=false;
+  recognition.onstart=()=>{ recording=true; btn.classList.add("recording"); btn.textContent="⏹"; };
+  recognition.onresult=(ev)=>{ const txt=ev.results[0][0].transcript; document.getElementById("input").value=txt; };
+  recognition.onend=()=>{ recording=false; btn.classList.remove("recording"); btn.textContent="🎤"; };
+  recognition.onerror=(ev)=>{ recording=false; btn.classList.remove("recording"); btn.textContent="🎤"; alert("语音识别失败："+ev.error); };
+  recognition.start();
+}
+function toggleSpeak(){
+  speakEnabled=!speakEnabled;
+  const btn=document.getElementById("speakBtn");
+  btn.classList.toggle("off",!speakEnabled);
+  btn.textContent=speakEnabled?"🔊":"🔇";
+  if(speakEnabled && !("speechSynthesis" in window)){ alert("当前浏览器不支持朗读"); speakEnabled=false; }
+}
+function speakText(t){
+  if(!speakEnabled||!("speechSynthesis" in window)||!t)return;
+  window.speechSynthesis.cancel();
+  const u=new SpeechSynthesisUtterance(t); u.lang="zh-CN"; u.rate=1;
+  window.speechSynthesis.speak(u);
+}
+function onImagePicked(ev){
+  const file=ev.target.files[0]; if(!file)return;
+  const reader=new FileReader();
+  reader.onload=()=>{
+    pendingImage=reader.result;
+    const box=document.getElementById("imgPreview"); box.style.display="flex"; box.innerHTML="";
+    const img=el("img"); img.src=pendingImage; box.appendChild(img);
+    const rm=el("button",null,"移除"); rm.onclick=()=>{pendingImage=null;box.style.display="none";document.getElementById("imgInput").value="";};
+    box.appendChild(rm);
+  };
+  reader.readAsDataURL(file);
+}
+// ===== 可视化编排 + 插件市场 =====
+let orchNodes=[], currentWorkflowId=null;
+function openOrchestrator(){
+  document.getElementById("orchModal").classList.add("show");
+  renderOrchNodes(); loadPlugins(); loadWorkflows();
+}
+function closeOrch(){ document.getElementById("orchModal").classList.remove("show"); }
+function addOrchNode(){
+  const agent=document.getElementById("orchAgentSel").value;
+  const label=document.getElementById("orchLabel").value.trim()||agent;
+  orchNodes.push({id:"n"+(Date.now()%100000),agent_id:agent,label});
+  document.getElementById("orchLabel").value="";
+  renderOrchNodes();
+}
+function renderOrchNodes(){
+  const box=document.getElementById("orchNodes"); box.innerHTML="";
+  orchNodes.forEach((n,i)=>{
+    const d=el("div","orch-node");
+    d.appendChild(el("span","idx",String(i+1)));
+    d.appendChild(el("span","sp",`${n.label} · ${n.agent_id}`));
+    const up=el("button",null,"↑"), down=el("button",null,"↓"), del=el("button",null,"✕");
+    up.onclick=()=>{if(i>0){[orchNodes[i-1],orchNodes[i]]=[orchNodes[i],orchNodes[i-1]];renderOrchNodes();}};
+    down.onclick=()=>{if(i<orchNodes.length-1){[orchNodes[i+1],orchNodes[i]]=[orchNodes[i],orchNodes[i+1]];renderOrchNodes();}};
+    del.onclick=()=>{orchNodes.splice(i,1);renderOrchNodes();};
+    d.appendChild(up); d.appendChild(down); d.appendChild(del); box.appendChild(d);
+  });
+  if(!orchNodes.length) box.appendChild(el("div","hint","（暂无节点，请添加）"));
+}
+async function loadPlugins(){
+  const box=document.getElementById("orchPlugins");
+  try{
+    const j=await (await fetch(API+"/api/plugins",{headers:authHeaders()})).json();
+    box.innerHTML="";
+    j.plugins.forEach(p=>{
+      const d=el("div","orch-plugin");
+      const cb=document.createElement("input"); cb.type="checkbox"; cb.checked=p.enabled; cb.style.width="auto";
+      cb.onchange=async()=>{await fetch(API+"/api/plugins/"+p.id+"/toggle",{method:"POST",headers:authHeaders()});};
+      d.appendChild(cb); d.appendChild(el("span","sp",`${p.name} — ${p.description}`)); box.appendChild(d);
+    });
+  }catch(e){box.textContent="加载失败";}
+}
+async function loadWorkflows(){
+  // 预留：工作流列表加载（本演示以当前编辑为主）
+}
+function buildEdges(){ return orchNodes.slice(0,-1).map((n,i)=>({from:n.id,to:orchNodes[i+1].id})); }
+async function saveWorkflow(){
+  const payload={name:"可视化工作流",nodes:orchNodes,edges:buildEdges(),input:document.getElementById("orchInput").value};
+  try{
+    const j=await (await fetch(API+"/api/workflows",{method:"POST",headers:{"Content-Type":"application/json",...authHeaders()},body:JSON.stringify(payload)})).json();
+    currentWorkflowId=j.workflow.id;
+    alert(j.ok?("已保存："+currentWorkflowId):("校验失败："+j.message));
+  }catch(e){alert("保存失败："+e.message);}
+}
+async function runWorkflow(){
+  const result=document.getElementById("orchResult"); result.style.display="block"; result.textContent="执行中…";
+  try{
+    if(!currentWorkflowId){ await saveWorkflow(); }
+    if(!currentWorkflowId){ result.textContent="请先保存工作流"; return; }
+    const j=await (await fetch(API+"/api/workflows/"+currentWorkflowId+"/run",{method:"POST",headers:authHeaders()})).json();
+    if(j.error){ result.textContent="错误："+j.error; return; }
+    result.textContent=(j.steps||[]).map(s=>`[${s.agent_id}]\n${s.output}`).join("\n\n")||"（无输出）";
+  }catch(e){ result.textContent="执行失败："+e.message; }
+}
 function el(tag, cls, text){ const e=document.createElement(tag); if(cls)e.className=cls; if(text!==undefined)e.textContent=text; return e; }
 
 async function checkHealth(){
@@ -123,13 +353,13 @@ function updateModels(){
 document.getElementById("providerSel").addEventListener("change",updateModels);
 
 function loadThreads(){
-  fetch(API+"/api/threads").then(r=>r.json()).then(j=>{
+  fetch(API+"/api/threads",{headers:authHeaders()}).then(r=>r.json()).then(j=>{
     const box=document.getElementById("threads"); box.innerHTML="";
     j.threads.forEach(t=>{
       const d=el("div","thread"+(t.id===currentThread?" active":""));
       d.appendChild(el("span",null,"💬 对话 "+t.id.slice(-6)));
       const del=el("span","del","✕");
-      del.onclick=(ev)=>{ev.stopPropagation();fetch(API+"/api/threads/"+t.id,{method:"DELETE"}).then(()=>{if(t.id===currentThread)newThread();loadThreads();});};
+      del.onclick=(ev)=>{ev.stopPropagation();fetch(API+"/api/threads/"+t.id,{method:"DELETE",headers:authHeaders()}).then(()=>{if(t.id===currentThread)newThread();loadThreads();});};
       d.appendChild(del);
       d.onclick=()=>switchThread(t.id);
       box.appendChild(d);
@@ -138,7 +368,7 @@ function loadThreads(){
 }
 function newThread(){ currentThread=null; document.getElementById("messages").innerHTML=""; document.getElementById("agentChip").textContent="未路由"; loadThreads(); }
 async function switchThread(id){
-  currentThread=id; const j=await (await fetch(API+"/api/threads/"+id)).json();
+  currentThread=id; const j=await (await fetch(API+"/api/threads/"+id,{headers:authHeaders()})).json();
   const box=document.getElementById("messages"); box.innerHTML="";
   j.messages.forEach(m=>{ if(m.role==="user")addUserMsg(m.content,false); else addAssistantMsg(m.content,false); });
   loadThreads();
@@ -181,9 +411,64 @@ function handleEvent(e){
     showConfirm(e.value);
   }
   else if(t==="CUSTOM" && e.name==="confirmation_result"){ removeConfirm(e.value.toolCallId); }
+  else if(t==="CUSTOM" && e.name==="memory_loaded"){
+    if(currentAssistantEl){ const r=currentAssistantEl.reason; r.style.display="block"; r.textContent+=` ｜ 已加载 ${e.value.count} 条记忆`; }
+  }
+  else if(t==="CUSTOM" && e.name==="memory_saved"){
+    if(currentAssistantEl){ const r=currentAssistantEl.reason; r.style.display="block"; r.textContent+=` ｜ 已记住本轮对话`; }
+  }
+  else if(t==="CUSTOM" && e.name==="model_selected"){
+    if(currentAssistantEl){ const r=currentAssistantEl.reason; r.style.display="block"; r.textContent+=` ｜ 智能选模：${e.value.model}（${e.value.reason}）`; }
+  }
+  else if(t==="CUSTOM" && e.name==="cost"){
+    document.getElementById("costChip").textContent="💰 ¥"+Number(e.value.cost_cny).toFixed(6);
+  }
+  else if(t==="CUSTOM" && e.name==="agent_delegation"){
+    if(currentAssistantEl){ const c=el("div","toolcard");
+      c.appendChild(el("div","t",`🤝 A2A 委派：${e.value.from} → ${e.value.targetName}`));
+      c.appendChild(el("pre","",e.value.task)); currentAssistantEl.bubble.appendChild(c); scrollBottom(); }
+  }
+  else if(t==="CUSTOM" && e.name==="ui_render"){
+    if(currentAssistantEl){ const box=el("div","a2ui"); box.appendChild(renderComponent(e.value.component));
+      currentAssistantEl.bubble.appendChild(box); scrollBottom(); }
+  }
   else if(t==="RUN_ERROR"){
     if(currentAssistantEl){ currentAssistantEl.bubble.textContent+="\n\n⚠️ 错误："+e.message; }
   }
+}
+
+function renderComponent(c){
+  if(!c) return el("div");
+  const wrap=el("div","a2ui-"+c.type);
+  const p=c.props||{};
+  if(c.type==="metric"){
+    wrap.appendChild(el("div","a2ui-metric-label",String(p.label||"")));
+    wrap.appendChild(el("div","a2ui-metric-value",String(p.value??"")));
+  } else if(c.type==="text"){
+    wrap.appendChild(el("div",null,String(p.text||"")));
+  } else if(c.type==="card"){
+    if(p.title) wrap.appendChild(el("div","a2ui-card-title",String(p.title)));
+    (c.children||[]).forEach(ch=>wrap.appendChild(renderComponent(ch)));
+  } else if(c.type==="table"){
+    const cols=p.columns||[], rows=p.rows||[];
+    const table=el("table","a2ui-table");
+    const thead=el("thead"); const trh=el("tr");
+    cols.forEach(col=>trh.appendChild(el("th",null,String(col)))); thead.appendChild(trh); table.appendChild(thead);
+    const tbody=el("tbody");
+    rows.forEach(row=>{ const tr=el("tr");
+      (Array.isArray(row)?row:cols.map(c=>row[c])).forEach(v=>tr.appendChild(el("td",null,String(v??"")))); tbody.appendChild(tr); });
+    table.appendChild(tbody); wrap.appendChild(table);
+  } else if(c.type==="chart"){
+    const labels=p.labels||[], values=(p.values||[]).map(Number);
+    if(p.title) wrap.appendChild(el("div","a2ui-card-title",String(p.title)));
+    const max=Math.max(...values,1);
+    values.forEach((v,i)=>{ const bar=el("div","a2ui-bar-row");
+      bar.appendChild(el("span","a2ui-bar-label",String(labels[i]||"")));
+      const track=el("div","a2ui-bar-track"); const fill=el("div","a2ui-bar-fill");
+      fill.style.width=(v/max*100)+"%"; track.appendChild(fill); bar.appendChild(track);
+      bar.appendChild(el("span","a2ui-bar-val",String(v))); wrap.appendChild(bar); });
+  }
+  return wrap;
 }
 function showConfirm(v){
   if(!currentAssistantEl)return;
@@ -212,33 +497,62 @@ async function send(){
   const provider=document.getElementById("providerSel").value;
   const model=document.getElementById("modelSel").value;
   const body={message:text,threadId:currentThread};
+  const auto=document.getElementById("autoModelChk").checked;
+  if(auto)body.autoModel=true;
+  if(pendingImage)body.image=pendingImage;
   if(provider)body.provider=provider; if(model)body.model=model;
 
-  try{
-    const resp=await fetch(API+"/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  lastEventId=0; currentRunId=null;
+  let finished=false, retries=0;
+  async function consumeStream(resp){
     const reader=resp.body.getReader(), decoder=new TextDecoder(); let buf="";
-    typing.remove();
     while(true){
-      const {value,done}=await reader.read(); if(done)break;
+      const {value,done}=await reader.read();
+      if(done){ if(!finished) throw new Error("stream interrupted"); break; }
       buf+=decoder.decode(value,{stream:true});
       let idx;
       while((idx=buf.indexOf("\n\n"))>=0){
         const frame=buf.slice(0,idx); buf=buf.slice(idx+2);
-        if(!frame.startsWith("data: "))continue;
-        const data=frame.slice(6).trim(); if(data==="[DONE]")continue;
-        try{handleEvent(JSON.parse(data));}catch(e){console.error("parse",e,data);}
+        let sid=null, data=null;
+        frame.split("\n").forEach(line=>{
+          if(line.startsWith("id: ")) sid=parseInt(line.slice(4),10);
+          else if(line.startsWith("data: ")) data=line.slice(6).trim();
+        });
+        if(sid!=null) lastEventId=Math.max(lastEventId,sid);
+        if(data==="[DONE]"){ finished=true; continue; }
+        if(!data) continue;
+        try{ const e=JSON.parse(data); if(e.type==="RUN_FINISHED")finished=true; handleEvent(e); }
+        catch(err){ console.error("parse",err,data); }
+      }
+    }
+  }
+  try{
+    let resp=await fetch(API+"/api/chat",{method:"POST",headers:{"Content-Type":"application/json",...authHeaders()},body:JSON.stringify(body)});
+    typing.remove();
+    if(resp.headers.get("X-Run-Id")) currentRunId=resp.headers.get("X-Run-Id");
+    while(!finished && retries<3){
+      try{ await consumeStream(resp); }
+      catch(e){
+        if(finished)break;
+        retries++;
+        if(!currentRunId) throw e;
+        // 断线续传：带 Last-Event-ID 从断点回放，不重跑 Agent
+        resp=await fetch(API+"/api/chat",{method:"POST",headers:{"Content-Type":"application/json","Last-Event-ID":String(lastEventId),...authHeaders()},body:JSON.stringify({message:"",threadId:currentThread,runId:currentRunId})});
       }
     }
   }catch(e){
     if(currentAssistantEl)currentAssistantEl.bubble.textContent+="\n\n⚠️ 连接失败："+e.message+"（请确认已运行 ./start.sh）";
   }finally{
     busy=false; document.getElementById("sendBtn").disabled=false; input.focus();
+    if(pendingImage){ pendingImage=null; document.getElementById("imgPreview").style.display="none"; document.getElementById("imgInput").value=""; }
+    if(currentAssistantEl && currentAssistantEl.text) speakText(currentAssistantEl.text);
   }
 }
 document.getElementById("input").addEventListener("keydown",e=>{
   if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}
 });
-checkHealth(); loadThreads();
+document.getElementById("speakBtn").classList.add("off"); document.getElementById("speakBtn").textContent="🔇";
+checkHealth(); loadThreads(); refreshUser(); refreshCostChip();
 </script>
 </body>
 </html>
