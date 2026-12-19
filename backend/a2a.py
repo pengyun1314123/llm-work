@@ -52,8 +52,11 @@ CARDS = build_cards()
 
 
 def card_document() -> dict:
-    """返回 A2A 能力发现文档（/.well-known/agent.json 风格）。"""
-    return {aid: card.model_dump() for aid, card in CARDS.items()}
+    """返回 A2A 能力发现文档（/.well-known/agent.json 风格）。
+
+    每次调用实时重建：自定义 Agent 注册/删除后立即生效（热插拔）。
+    """
+    return {aid: card.model_dump() for aid, card in build_cards().items()}
 
 
 def delegate_tool_def() -> dict:

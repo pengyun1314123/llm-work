@@ -51,10 +51,14 @@ class AgentSpec:
     system_prompt: str
     tools: list[str] = field(default_factory=list)
     preferred_provider: str = "deepseek"
+    preferred_model: str = ""  # 首选模型；空 = 用 provider 默认模型
+    icon: str = "🤖"  # 卡片图标（emoji）
     use_mcp: bool = False  # 是否挂载 MCP Server 的外部工具
+    mcp_servers: list[str] = field(default_factory=list)  # 挂载的 MCP 服务 id；空 = 内置工具服务
     can_delegate: bool = False  # 是否可把子任务委派给其他 Agent（A2A）
     use_a2ui: bool = False  # 是否可生成声明式 UI 组件（A2UI）
     use_rag: bool = False  # 是否挂载私有知识库检索工具（RAG）
+    builtin: bool = True  # 是否内置（内置不可编辑/删除；自定义 Agent 为 False）
 
 
 AGENTS: dict[str, AgentSpec] = {
@@ -106,12 +110,16 @@ def agent_catalog() -> list[dict]:
             "id": a.id,
             "name": a.name,
             "description": a.description,
+            "icon": a.icon,
             "tools": a.tools,
             "preferred_provider": a.preferred_provider,
+            "preferred_model": a.preferred_model,
             "use_mcp": a.use_mcp,
+            "mcp_servers": a.mcp_servers,
             "can_delegate": a.can_delegate,
             "use_rag": a.use_rag,
             "use_a2ui": a.use_a2ui,
+            "builtin": a.builtin,
         }
         for a in AGENTS.values()
     ]

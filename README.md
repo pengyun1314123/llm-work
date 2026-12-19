@@ -48,6 +48,8 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | 多模型统一接入（DeepSeek + 智谱） | P0/S1 | `backend/gateway.py` |
 | 意图识别 / 路由（意图模型 + 规则降级） | P0 | `backend/intent.py` |
 | 内置 Agent 注册中心（4 个 + 视觉） | P0 | `backend/config.py` |
+| **动态 Agent 注册（A2A Card 语义，热插拔，后台页可视化管理）** | P0 | `backend/registry.py` `frontend/agents.html` |
+| **MCP 服务注册中心（stdio/http 双传输，Agent 可挂载多个服务）** | P1 | `backend/registry.py` `backend/mcp_client.py` |
 | Agent 编排与工具调用 | P0 | `backend/orchestrator.py` |
 | SSE 流式返回（AG-UI 事件，带序号） | P0 | `backend/events.py` `backend/app.py` |
 | 人工确认（Human-in-the-loop，含竞态修复） | P0 | `backend/orchestrator.py` |
@@ -124,6 +126,7 @@ cd backend
 backend/
   app.py / config.py / events.py / gateway.py / intent.py / tools.py
   logging_setup.py       分级日志（logs/ 目录，按天滚动，保留 14 天）
+  registry.py            动态注册中心（自定义 Agent 热插拔 + MCP 服务注册，数据 .traces/agents.json 与 mcp_servers.json）
   orchestrator.py        编排核心（HITL / 委派 / RAG / A2UI / 多模态 / 插件注入）
   mcp_client.py + mcp_server/tools_server.py   MCP 真工具
   memory.py              长期记忆（mem0 + 本地 Qdrant，数据 .mem0_data/）

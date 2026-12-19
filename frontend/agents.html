@@ -7,7 +7,7 @@
 <style>
   :root{
     --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --text:#e6edf3; --muted:#8b949e;
-    --border:#30363d; --accent:#5b8cff; --accent2:#8b5cf6; --ok:#3fb950; --user:#1f6feb33;
+    --border:#30363d; --accent:#5b8cff; --accent2:#8b5cf6; --ok:#3fb950; --bad:#f85149; --warn:#d29922; --user:#1f6feb33;
   }
   *{box-sizing:border-box;margin:0;padding:0}
   body{background:var(--bg);color:var(--text);font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;height:100vh;display:flex;flex-direction:column}
@@ -16,11 +16,12 @@
   .topbar .sub{font-size:11px;color:var(--muted)}
   .topbar .actions{margin-left:auto;display:flex;gap:8px;align-items:center}
   .chip{font-size:11px;padding:3px 9px;border-radius:12px;background:var(--panel2);color:var(--muted);border:1px solid var(--border)}
-  .chip.ok{color:var(--ok)}
-  .chip.bad{color:#f85149}
+  .chip.ok{color:var(--ok)} .chip.bad{color:var(--bad)}
   button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 12px;font-size:12px;font-family:inherit;cursor:pointer}
   button:hover{border-color:var(--accent)}
   button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;color:#fff}
+  button.danger:hover{border-color:var(--bad);color:var(--bad)}
+  button:disabled{opacity:.5;cursor:not-allowed}
   .wrap{flex:1;overflow-y:auto;padding:24px 32px}
   .section-title{font-size:13px;color:var(--muted);margin:4px 0 14px;display:flex;align-items:center;gap:10px}
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px;max-width:1200px}
@@ -35,18 +36,54 @@
   .badge{font-size:10px;padding:2px 8px;border-radius:10px;border:1px solid var(--border);color:var(--muted);background:var(--panel2)}
   .badge.on{color:var(--ok);border-color:rgba(63,185,80,.4)}
   .badge.tool{color:#9fb3c8;border-color:rgba(159,179,200,.3)}
+  .badge.custom{color:var(--accent2);border-color:rgba(139,92,246,.4)}
   .card-foot{display:flex;align-items:center;justify-content:space-between;margin-top:auto;padding-top:8px;border-top:1px dashed var(--border)}
   .model{font-size:11px;color:var(--muted)}
   .go{font-size:12px;color:var(--accent);font-weight:500}
   .card:hover .go{text-decoration:underline}
+  .card-ops{position:absolute;top:10px;right:10px;display:none;gap:6px}
+  .card:hover .card-ops{display:flex}
+  .icon-btn{padding:2px 7px;font-size:11px;border-radius:6px}
+  .add-card{align-items:center;justify-content:center;min-height:170px;border-style:dashed;color:var(--muted);gap:8px}
+  .add-card:hover{color:var(--accent)}
+  .add-card .plus{font-size:30px;line-height:1}
   .empty{color:var(--muted);font-size:13px;padding:40px;text-align:center}
   .hint{font-size:11px;color:var(--muted);margin-top:14px;line-height:1.7;max-width:1200px}
+  .sep{border:none;border-top:1px solid var(--border);margin:26px 0 18px;max-width:1200px}
+  /* 服务列表 */
+  .srv-row{display:flex;align-items:center;gap:12px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 16px;max-width:1200px;margin-bottom:10px}
+  .srv-icon{width:34px;height:34px;border-radius:8px;background:var(--panel2);display:flex;align-items:center;justify-content:center;font-size:16px;flex-shrink:0}
+  .srv-name{font-size:13px;font-weight:600}
+  .srv-meta{font-size:11px;color:var(--muted);font-family:ui-monospace,Menlo,monospace;margin-top:2px;word-break:break-all}
+  .srv-ops{margin-left:auto;display:flex;gap:6px;align-items:center}
+  .srv-status{font-size:11px}
+  /* 弹窗 */
+  .mask{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:flex-start;justify-content:center;z-index:50;overflow-y:auto;padding:40px 16px}
+  .mask.open{display:flex}
+  .modal{background:var(--panel);border:1px solid var(--border);border-radius:14px;width:560px;max-width:100%;padding:22px 24px;box-shadow:0 20px 60px rgba(0,0,0,.5)}
+  .modal h2{font-size:15px;margin-bottom:4px}
+  .modal .sub{font-size:11px;color:var(--muted);margin-bottom:16px}
+  .frow{display:flex;gap:12px;margin-bottom:12px}
+  .fcol{flex:1;display:flex;flex-direction:column;gap:5px}
+  label{font-size:11.5px;color:var(--muted)}
+  label .req{color:var(--bad)}
+  input,select,textarea{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12.5px;font-family:inherit;outline:none;width:100%}
+  input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+  textarea{resize:vertical;min-height:64px;line-height:1.6}
+  .checks{display:flex;flex-wrap:wrap;gap:8px}
+  .check-item{display:flex;align-items:center;gap:6px;font-size:12px;background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:6px 10px;cursor:pointer;user-select:none}
+  .check-item input{width:auto;accent-color:var(--accent)}
+  .check-item.on{border-color:var(--accent)}
+  .mfoot{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+  .err{color:var(--bad);font-size:12px;min-height:16px;margin-top:6px}
+  .test-result{font-size:11.5px;margin-top:6px;line-height:1.7}
+  .test-result.ok{color:var(--ok)} .test-result.bad{color:var(--bad)}
 </style>
 </head>
 <body>
   <div class="topbar">
     <h1>⚙️ Agent 后台</h1>
-    <span class="sub">已连接 Agent 卡片 · 点击卡片发起指定对话</span>
+    <span class="sub">Agent 卡片管理（A2A）· MCP 服务管理 · 点击卡片发起指定对话</span>
     <div class="actions">
       <span class="chip" id="dsChip">DeepSeek --</span>
       <span class="chip" id="zpChip">智谱 --</span>
@@ -57,74 +94,413 @@
   <div class="wrap">
     <div class="section-title" id="count">已连接 Agent（加载中…）</div>
     <div class="grid" id="grid"></div>
-    <div class="hint">
-      说明：点击任意卡片将跳转到对话页，并<b>跳过意图路由</b>直接使用该 Agent 对话（顶部 chip 显示"指定 → …"，点 ✕ 可退出指定）。
-      未登录时对话归属 anonymous；登录后（alice/bob/carol/dave，密码 123456）会话与记忆按用户隔离。
+
+    <hr class="sep">
+    <div class="section-title" id="srvCount">MCP 服务（Agent 的工具能力源）</div>
+    <div id="srvList"></div>
+    <div style="max-width:1200px">
+      <button class="primary" onclick="openServerModal()">＋ 添加 MCP 服务</button>
+    </div>
+
+    <div class="hint" style="margin-top:20px">
+      说明：<b>Agent 卡片</b>遵循 A2A Agent Card 语义（名称/描述/技能/能力/默认模型），自定义 Agent 注册后与内置平权——
+      意图路由、A2A 委派、能力发现文档（/.well-known/agent.json）全部实时生效；内置 Agent 不可编辑/删除。
+      <b>MCP 服务</b>是 Agent 的工具能力源（MCP 给 Agent 装手，A2A 给 Agent 同事），注册后在新建/编辑 Agent 时可勾选挂载，
+      支持 stdio（本地进程）与 http（Streamable HTTP 远端）两种标准传输。
+      点击 Agent 卡片跳转对话页并跳过意图路由；未登录归属 anonymous，登录后（alice/bob/carol/dave，密码 123456）按用户隔离。
     </div>
   </div>
+
+  <!-- Agent 新建/编辑弹窗 -->
+  <div class="mask" id="agentMask">
+    <div class="modal">
+      <h2 id="agentModalTitle">新建 Agent</h2>
+      <div class="sub">A2A Agent Card 语义：注册后立即进入意图路由与 A2A 能力发现，重启不丢失</div>
+      <div class="frow">
+        <div class="fcol" style="flex:0 0 90px"><label>图标</label><input id="fIcon" maxlength="4" value="🧩"></div>
+        <div class="fcol" style="flex:0 0 150px"><label>ID <span class="req">*</span></label><input id="fId" placeholder="小写字母/数字，如 sales"></div>
+        <div class="fcol"><label>名称 <span class="req">*</span></label><input id="fName" placeholder="如 销售顾问"></div>
+      </div>
+      <div class="frow">
+        <div class="fcol"><label>描述（卡片与意图路由都会用到）</label><textarea id="fDesc" placeholder="这个 Agent 擅长做什么"></textarea></div>
+      </div>
+      <div class="frow">
+        <div class="fcol"><label>System Prompt（人设与行为规则）</label><textarea id="fPrompt" placeholder="你是…，请…，使用中文回答"></textarea></div>
+      </div>
+      <div class="frow">
+        <div class="fcol" style="flex:0 0 160px"><label>模型提供商</label><select id="fProvider" onchange="fillModels()"></select></div>
+        <div class="fcol" style="flex:0 0 190px"><label>首选模型（空=默认）</label><select id="fModel"></select></div>
+        <div class="fcol"></div>
+      </div>
+      <div class="frow">
+        <div class="fcol"><label>能力</label><div class="checks" id="fCaps"></div></div>
+      </div>
+      <div class="frow">
+        <div class="fcol"><label>内置工具</label><div class="checks" id="fTools"></div></div>
+      </div>
+      <div class="frow">
+        <div class="fcol"><label>MCP 服务挂载（勾选后自动启用 MCP 能力）</label><div class="checks" id="fSrvs"></div></div>
+      </div>
+      <div class="err" id="agentErr"></div>
+      <div class="mfoot">
+        <button onclick="closeAgentModal()">取消</button>
+        <button class="primary" onclick="saveAgent()">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MCP 服务弹窗 -->
+  <div class="mask" id="srvMask">
+    <div class="modal">
+      <h2>添加 MCP 服务</h2>
+      <div class="sub">MCP（Model Context Protocol）标准工具协议；注册后可挂载给任意 Agent</div>
+      <div class="frow">
+        <div class="fcol" style="flex:0 0 150px"><label>ID <span class="req">*</span></label><input id="sId" placeholder="小写字母/数字"></div>
+        <div class="fcol"><label>名称 <span class="req">*</span></label><input id="sName" placeholder="如 天气服务"></div>
+        <div class="fcol" style="flex:0 0 120px"><label>传输方式</label>
+          <select id="sTransport" onchange="onTransport()">
+            <option value="stdio">stdio 本地进程</option>
+            <option value="http">http 远端端点</option>
+          </select>
+        </div>
+      </div>
+      <div class="frow" id="sStdioRows">
+        <div class="fcol" style="flex:0 0 180px"><label>command</label><input id="sCommand" placeholder="如 python3.11 / npx"></div>
+        <div class="fcol"><label>args（逗号分隔）</label><input id="sArgs" placeholder="如 path/to/server.py, --port 3000"></div>
+      </div>
+      <div class="frow" id="sHttpRow" style="display:none">
+        <div class="fcol"><label>URL（Streamable HTTP 端点）</label><input id="sUrl" placeholder="http://localhost:3000/mcp"></div>
+      </div>
+      <div class="frow">
+        <div class="fcol"><label>env（JSON，可选）</label><input id="sEnv" placeholder='{"API_KEY":"xxx"}'></div>
+      </div>
+      <div class="err" id="srvErr"></div>
+      <div class="test-result" id="srvTest"></div>
+      <div class="mfoot">
+        <button onclick="closeServerModal()">取消</button>
+        <button onclick="testServerForm()">测试连通</button>
+        <button class="primary" onclick="saveServer()">保存</button>
+      </div>
+    </div>
+  </div>
+
 <script>
 const API = "http://127.0.0.1:8000";
-const ICONS = {general:"🤖", coder:"👨‍💻", writer:"✍️", analyst:"📊"};
+const CAPS = [["use_mcp","MCP 外部工具"],["can_delegate","A2A 委派"],["use_a2ui","A2UI 生成界面"],["use_rag","RAG 知识库"]];
+let PROVIDERS = {}, TOOLS = [], SERVERS = [];
+let editAgentId = null;   // null=新建；否则编辑该 id
+let formServerIds = [];   // 表单里待测连通的临时 server（未保存先测）
 
 function el(tag, cls, text){ const e=document.createElement(tag); if(cls)e.className=cls; if(text!==undefined)e.textContent=text; return e; }
+function $(id){ return document.getElementById(id); }
 
-async function loadHealth(){
-  try{
-    const j=await (await fetch(API+"/api/health")).json();
-    const p=j.providers||{};
-    setChip("dsChip","DeepSeek",p.deepseek);
-    setChip("zpChip","智谱",p.zhipu);
-  }catch(e){
-    const c1=document.getElementById("dsChip"), c2=document.getElementById("zpChip");
-    [c1,c2].forEach(c=>{c.textContent="服务未连接";c.classList.add("bad");c.classList.remove("ok");});
-    document.getElementById("grid").innerHTML='<div class="empty">后端未连接（请先运行 ./start.sh）</div>';
-  }
+async function jget(url){ const r=await fetch(API+url); if(!r.ok) throw new Error(await r.text()); return r.json(); }
+async function jsend(method,url,body){
+  const r=await fetch(API+url,{method,headers:{"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(j.error||j.detail||("HTTP "+r.status));
+  return j;
 }
+
 function setChip(id,name,ready){
-  const c=document.getElementById(id);
+  const c=$(id);
   c.textContent=name+(ready===true?" ✓":ready===false?" ✗":" --");
   c.classList.toggle("ok",ready===true); c.classList.toggle("bad",ready===false);
 }
 
+async function loadHealth(){
+  try{
+    const j=await jget("/api/health");
+    const p=j.providers||{};
+    setChip("dsChip","DeepSeek",p.deepseek); setChip("zpChip","智谱",p.zhipu);
+  }catch(e){
+    ["dsChip","zpChip"].forEach(id=>{const c=$(id);c.textContent="服务未连接";c.classList.add("bad");c.classList.remove("ok");});
+    $("grid").innerHTML='<div class="empty">后端未连接（请先运行 ./start.sh）</div>';
+    $("srvList").innerHTML="";
+  }
+}
+
+function capBadges(a){
+  const badges=el("div","badges");
+  const cap=[["MCP 外部工具",a.use_mcp],["A2A 委派",a.can_delegate],["A2UI 生成界面",a.use_a2ui],["RAG 知识库",a.use_rag]];
+  cap.forEach(([label,on])=>badges.appendChild(el("span","badge"+(on?" on":""),(on?"✓ ":"")+label)));
+  if(!a.builtin) badges.appendChild(el("span","badge custom","自定义"));
+  (a.tools||[]).forEach(t=>badges.appendChild(el("span","badge tool","🔧 "+t)));
+  (a.mcp_servers||[]).forEach(s=>badges.appendChild(el("span","badge tool","🔌 "+s)));
+  return badges;
+}
+
 async function load(){
   await loadHealth();
-  const grid=document.getElementById("grid");
-  grid.innerHTML="";
-  let agents=[];
   try{
-    const j=await (await fetch(API+"/api/agents")).json();
-    agents=j.agents||[];
-  }catch(e){ document.getElementById("count").textContent="已连接 Agent（加载失败）"; return; }
-  document.getElementById("count").textContent=`已连接 Agent（${agents.length} 个）`;
-  if(!agents.length){ grid.innerHTML='<div class="empty">暂无已注册 Agent</div>'; return; }
+    const [agents, servers, tools, provs] = await Promise.all([
+      jget("/api/agents"), jget("/api/mcp-servers"), jget("/api/tools"), jget("/api/providers")
+    ]);
+    SERVERS = servers.servers||[];
+    TOOLS = tools.tools||[];
+    PROVIDERS = provs;
+    renderAgents(agents.agents||[]);
+    renderServers();
+    renderFormOptions();
+  }catch(e){ $("count").textContent="已连接 Agent（加载失败："+e.message+"）"; }
+}
+
+function renderAgents(agents){
+  const grid=$("grid"); grid.innerHTML="";
+  $("count").textContent=`已连接 Agent（${agents.length} 个，其中自定义 ${agents.filter(a=>!a.builtin).length} 个）`;
   agents.forEach(a=>{
     const card=el("div","card");
     card.title="点击开始与 "+a.name+" 对话";
-    // 头部
     const head=el("div","card-head");
-    head.appendChild(el("div","avatar",ICONS[a.id]||"🤖"));
+    head.appendChild(el("div","avatar",a.icon||"🤖"));
     const nameBox=el("div");
     nameBox.appendChild(el("div","card-name",a.name));
     nameBox.appendChild(el("div","card-id",a.id));
     head.appendChild(nameBox);
     card.appendChild(head);
-    // 描述
     card.appendChild(el("div","card-desc",a.description||""));
-    // 能力徽章
-    const badges=el("div","badges");
-    const cap=[["MCP 外部工具",a.use_mcp],["A2A 委派",a.can_delegate],["A2UI 生成界面",a.use_a2ui],["RAG 知识库",a.use_rag]];
-    cap.forEach(([label,on])=>{ const b=el("span","badge"+(on?" on":""),(on?"✓ ":"")+label); badges.appendChild(b); });
-    (a.tools||[]).forEach(t=>badges.appendChild(el("span","badge tool","🔧 "+t)));
-    card.appendChild(badges);
-    // 底部
+    card.appendChild(capBadges(a));
+    const modelText = a.preferred_model ? `${a.preferred_provider}/${a.preferred_model}` : (a.preferred_provider||"deepseek")+"/默认";
     const foot=el("div","card-foot");
-    foot.appendChild(el("span","model","默认模型：" + (a.preferred_provider||"deepseek")));
+    foot.appendChild(el("span","model","模型："+modelText));
     foot.appendChild(el("span","go","开始对话 →"));
     card.appendChild(foot);
+    // 自定义 Agent：编辑/删除
+    if(!a.builtin){
+      const ops=el("div","card-ops");
+      const bEdit=el("button","icon-btn","✏️ 编辑"); bEdit.onclick=(ev)=>{ev.stopPropagation();openAgentModal(a);};
+      const bDel=el("button","icon-btn danger","🗑 删除"); bDel.onclick=(ev)=>{ev.stopPropagation();deleteAgent(a);};
+      ops.appendChild(bEdit); ops.appendChild(bDel);
+      card.appendChild(ops);
+    }else{
+      const ops=el("div","card-ops");
+      ops.appendChild(el("span","badge","内置"));
+      card.appendChild(ops);
+    }
     card.onclick=()=>{ location.href="index.html?agent="+encodeURIComponent(a.id); };
     grid.appendChild(card);
   });
+  // "+" 新建卡片
+  const add=el("div","card add-card");
+  add.appendChild(el("div","plus","＋"));
+  add.appendChild(el("div",null,"新建 Agent"));
+  add.appendChild(el("div",null,"配置 A2A Agent Card"));
+  add.onclick=()=>openAgentModal(null);
+  grid.appendChild(add);
 }
+
+function renderServers(){
+  const list=$("srvList"); list.innerHTML="";
+  const customs=SERVERS.filter(s=>s.id!=="builtin");
+  $("srvCount").textContent=`MCP 服务（${SERVERS.length} 个：内置 1 + 自定义 ${customs.length}）`;
+  SERVERS.forEach(s=>{
+    const row=el("div","srv-row");
+    const icon=el("div","srv-icon","🔌");
+    const box=el("div");
+    box.appendChild(el("div","srv-name",s.name+(s.id==="builtin"?"（内置）":"")));
+    const meta=s.transport==="stdio"
+      ? `stdio · ${s.command} ${(s.args||[]).join(" ")}`.trim()
+      : `http · ${s.url}`;
+    box.appendChild(el("div","srv-meta",meta));
+    const status=el("span","srv-status chip", s.enabled?"已启用":"已停用");
+    status.classList.toggle("ok",s.enabled);
+    const ops=el("div","srv-ops");
+    ops.appendChild(status);
+    const bTest=el("button","icon-btn","🧪 测试"); bTest.onclick=()=>testServer(s.id,bTest);
+    ops.appendChild(bTest);
+    if(s.id!=="builtin"){
+      const bDel=el("button","icon-btn danger","🗑"); bDel.onclick=()=>deleteServer(s);
+      ops.appendChild(bDel);
+    }
+    row.appendChild(icon); row.appendChild(box); row.appendChild(ops);
+    list.appendChild(row);
+  });
+}
+
+// ---- Agent 表单 ----
+function checkRow(container, items, checkedSet, nameAttr){
+  container.innerHTML="";
+  items.forEach(([val,label])=>{
+    const item=el("label","check-item");
+    const cb=el("input"); cb.type="checkbox"; cb.name=nameAttr; cb.value=val; cb.checked=checkedSet.has(val);
+    cb.onchange=()=>item.classList.toggle("on",cb.checked);
+    if(cb.checked)item.classList.add("on");
+    item.appendChild(cb); item.appendChild(el("span",null,label));
+    container.appendChild(item);
+  });
+}
+function checkedOf(name){ return [...document.querySelectorAll(`input[name=${name}]:checked`)].map(i=>i.value); }
+
+function renderFormOptions(){
+  // provider/model
+  const pv=$("fProvider"); pv.innerHTML="";
+  Object.entries(PROVIDERS).forEach(([name,p])=>{
+    const o=el("option",null,name+(p.ready===false?"（key 未配置）":"")); o.value=name; pv.appendChild(o);
+  });
+  fillModels();
+  // 能力
+  checkRow($("fCaps"), CAPS, new Set(["use_rag"]), "cap");
+  // 工具
+  checkRow($("fTools"), TOOLS.map(t=>[t.name,t.name]), new Set(), "tool");
+  // MCP 服务
+  checkRow($("fSrvs"), SERVERS.map(s=>[s.id,s.name+(s.id==="builtin"?"（内置）":"")]), new Set(), "srv");
+}
+function fillModels(){
+  const p=PROVIDERS[$("fProvider").value];
+  const m=$("fModel"); m.innerHTML="";
+  (p&&p.models||[]).forEach(name=>{
+    const o=el("option",null,name===p.default?name+"（默认）":name); o.value=name; m.appendChild(o);
+  });
+  const blank=el("option",null,"（用 provider 默认模型）"); blank.value=""; m.insertBefore(blank,m.firstChild); m.value="";
+}
+
+function openAgentModal(a){
+  editAgentId = a ? a.id : null;
+  $("agentModalTitle").textContent = a ? "编辑 Agent：" + a.name : "新建 Agent";
+  $("fId").value = a ? a.id : "";
+  $("fId").disabled = !!a;
+  $("fIcon").value = a ? (a.icon||"🧩") : "🧩";
+  $("fName").value = a ? a.name : "";
+  $("fDesc").value = a ? (a.description||"") : "";
+  $("agentErr").textContent="";
+  renderFormOptions();
+  if(a){
+    // 详情拿 system_prompt
+    jget("/api/agents/"+a.id).then(d=>{
+      $("fPrompt").value = d.system_prompt||"";
+      $("fProvider").value = d.preferred_provider||"deepseek";
+      fillModels();
+      $("fModel").value = d.preferred_model||"";
+      setChecks("cap", (d.use_mcp?["use_mcp"]:[]).concat(d.can_delegate?["can_delegate"]:[]).concat(d.use_a2ui?["use_a2ui"]:[]).concat(d.use_rag?["use_rag"]:[]));
+      setChecks("tool", d.tools||[]);
+      setChecks("srv", d.mcp_servers||[]);
+    });
+  }else{
+    $("fPrompt").value=""; $("fModel").value=""; 
+    setChecks("cap",[]); setChecks("tool",[]); setChecks("srv",[]);
+  }
+  $("agentMask").classList.add("open");
+}
+function setChecks(name, vals){
+  document.querySelectorAll(`input[name=${name}]`).forEach(cb=>{
+    cb.checked=vals.includes(cb.value);
+    cb.closest(".check-item").classList.toggle("on",cb.checked);
+  });
+}
+function closeAgentModal(){ $("agentMask").classList.remove("open"); }
+
+async function saveAgent(){
+  $("agentErr").textContent="";
+  const payload={
+    id: $("fId").value.trim(),
+    name: $("fName").value.trim(),
+    icon: $("fIcon").value.trim()||"🧩",
+    description: $("fDesc").value.trim(),
+    system_prompt: $("fPrompt").value.trim(),
+    preferred_provider: $("fProvider").value,
+    preferred_model: $("fModel").value,
+    tools: checkedOf("tool"),
+    mcp_servers: checkedOf("srv"),
+    use_mcp: checkedOf("srv").length>0,
+    can_delegate: checkedOf("cap").includes("can_delegate"),
+    use_a2ui: checkedOf("cap").includes("use_a2ui"),
+    use_rag: checkedOf("cap").includes("use_rag"),
+  };
+  try{
+    if(editAgentId){ await jsend("PUT","/api/agents/"+editAgentId,payload); }
+    else{ await jsend("POST","/api/agents",payload); }
+    closeAgentModal(); load();
+  }catch(e){ $("agentErr").textContent="保存失败："+e.message; }
+}
+
+async function deleteAgent(a){
+  if(!confirm(`确定删除自定义 Agent「${a.name}」（${a.id}）？`)) return;
+  try{ await jsend("DELETE","/api/agents/"+a.id); load(); }
+  catch(e){ alert("删除失败："+e.message); }
+}
+
+// ---- MCP 服务表单 ----
+function openServerModal(){
+  $("sId").value=""; $("sName").value=""; $("sCommand").value=""; $("sArgs").value=""; $("sEnv").value=""; $("sUrl").value="";
+  $("sTransport").value="stdio"; onTransport();
+  $("srvErr").textContent=""; $("srvTest").textContent=""; $("srvTest").className="test-result";
+  $("srvMask").classList.add("open");
+}
+function closeServerModal(){ $("srvMask").classList.remove("open"); }
+function onTransport(){
+  const isHttp=$("sTransport").value==="http";
+  $("sStdioRows").style.display=isHttp?"none":"flex";
+  $("sHttpRow").style.display=isHttp?"flex":"none";
+}
+function serverFormPayload(){
+  let env={};
+  const envRaw=$("sEnv").value.trim();
+  if(envRaw){ try{ env=JSON.parse(envRaw); }catch(e){ throw new Error("env 不是合法 JSON"); } }
+  return {
+    id: $("sId").value.trim(), name: $("sName").value.trim(),
+    transport: $("sTransport").value,
+    command: $("sCommand").value.trim(),
+    args: $("sArgs").value.split(",").map(s=>s.trim()).filter(Boolean),
+    env, url: $("sUrl").value.trim(),
+  };
+}
+
+async function saveServer(){
+  $("srvErr").textContent=""; $("srvTest").textContent=""; $("srvTest").className="test-result";
+  let payload;
+  try{ payload=serverFormPayload(); }catch(e){ $("srvErr").textContent=e.message; return; }
+  try{
+    await jsend("POST","/api/mcp-servers",payload);
+    closeServerModal(); load();
+  }catch(e){ $("srvErr").textContent="保存失败："+e.message; }
+}
+
+async function testServerForm(){
+  $("srvErr").textContent=""; 
+  const out=$("srvTest");
+  out.className="test-result"; out.textContent="测试连接中…";
+  let payload;
+  try{ payload=serverFormPayload(); }catch(e){ out.textContent=""; $("srvErr").textContent=e.message; return; }
+  // 未保存的表单服务：先注册临时 id 再测，测完删除
+  const tmpId = payload.id || "tmp-" + Date.now().toString(36);
+  payload.id = tmpId;
+  try{
+    await jsend("POST","/api/mcp-servers",payload);
+  }catch(e){
+    if(!String(e.message).includes("已存在")){ out.textContent=""; $("srvErr").textContent="注册临时服务失败："+e.message; return; }
+  }
+  await runTest(tmpId, out, payload.id !== tmpId);
+}
+
+async function testServer(sid, btn){
+  const out=el("span","test-result");
+  if(btn){ btn.disabled=true; btn.textContent="测试中…"; }
+  const row=btn ? btn.parentElement.parentElement : null;
+  await runTest(sid, out, false);
+  if(btn){ btn.disabled=false; btn.textContent="🧪 测试"; }
+  if(row && out.textContent){ row.appendChild(out); setTimeout(()=>out.remove(), 8000); }
+}
+
+async function runTest(sid, out, cleanupTemp){
+  try{
+    const j=await jsend("POST","/api/mcp-servers/"+sid+"/test");
+    const names=(j.tools||[]).map(t=>t.name);
+    out.className="test-result ok";
+    out.textContent=`✓ 连通正常，发现 ${names.length} 个工具：${names.join(", ")||"（无）"}`;
+  }catch(e){
+    out.className="test-result bad";
+    out.textContent="✗ 连接失败："+e.message;
+  }finally{
+    if(cleanupTemp){ try{ await jsend("DELETE","/api/mcp-servers/"+sid); }catch(e){} }
+  }
+}
+
+async function deleteServer(s){
+  if(!confirm(`确定删除 MCP 服务「${s.name}」（${s.id}）？正在挂载它的 Agent 将退回内置工具。`)) return;
+  try{ await jsend("DELETE","/api/mcp-servers/"+s.id); load(); }
+  catch(e){ alert("删除失败："+e.message); }
+}
+
 load();
 </script>
 </body>

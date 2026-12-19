@@ -33,11 +33,13 @@ from observability import list_traces, get_trace
 from a2a import card_document
 from resume import RunStore
 from routing_policy import cost_summary
+import registry
 import rag
 import scheduler
 import plugins
 import workflows
 import asyncio
+from tools import TOOL_DEFS
 
 # 用 FastAPI 的 Header 依赖解析 Bearer token
 from fastapi import Header, Depends
@@ -83,6 +85,10 @@ async def lifespan(app: FastAPI):
             pass
     # 启动定时任务调度器
     scheduler.start_scheduler()
+    # 恢复动态注册的自定义 Agent 与 MCP 服务（热插拔，重启不丢）
+    n_agents = registry.load_agents()
+    n_servers = len([s for s in registry.all_servers() if s["id"] != registry.BUILTIN_SERVER_ID])
+    log.info("动态注册恢复：自定义 Agent %d 个，MCP 服务 %d 个", n_agents, n_servers)
     try:
         yield
     finally:
@@ -194,6 +200,35 @@ class LoginRequest(BaseModel):
     password: str = ""
 
 
+class AgentUpsertRequest(BaseModel):
+    """A2A Agent Card 语义的自定义 Agent 配置。"""
+    id: str = ""
+    name: str
+    icon: str = "🧩"
+    description: str = ""
+    system_prompt: str = ""
+    tools: list[str] = []
+    preferred_provider: str = "deepseek"
+    preferred_model: str = ""
+    use_mcp: bool = False
+    mcp_servers: list[str] = []
+    can_delegate: bool = False
+    use_a2ui: bool = False
+    use_rag: bool = False
+
+
+class MCPServerRequest(BaseModel):
+    """MCP 服务注册（stdio / http 两种标准传输）。"""
+    id: str = ""
+    name: str
+    transport: str = "stdio"
+    command: str = ""
+    args: list[str] = []
+    env: dict = {}
+    url: str = ""
+    enabled: bool = True
+
+
 @app.post("/api/login")
 async def login(req: LoginRequest):
     user = authenticate(req.username, req.password)
@@ -240,6 +275,97 @@ async def cost(limit: int = 1000):
 @app.get("/api/agents")
 async def agents():
     return {"agents": agent_catalog()}
+
+
+# ---- 动态注册中心：自定义 Agent（A2A Agent Card 语义）----
+@app.get("/api/agents/{aid}")
+async def agent_detail_api(aid: str):
+    d = registry.agent_detail(aid)
+    if not d:
+        raise HTTPException(404, "agent not found")
+    return d
+
+
+@app.post("/api/agents")
+async def agent_create(req: AgentUpsertRequest):
+    err = registry.validate_agent_payload(req.model_dump())
+    if err:
+        raise HTTPException(400, err)
+    spec = registry.register_agent(req.model_dump())
+    log.info("注册自定义 Agent id=%s name=%s tools=%s mcp_servers=%s", spec.id, spec.name, spec.tools, spec.mcp_servers)
+    return {"ok": True, "agent": spec.__dict__}
+
+
+@app.put("/api/agents/{aid}")
+async def agent_update(aid: str, req: AgentUpsertRequest):
+    err = registry.validate_agent_payload(req.model_dump(), exclude_id=aid)
+    if err:
+        raise HTTPException(400, err)
+    spec = registry.update_agent(aid, req.model_dump())
+    if not spec:
+        raise HTTPException(404, "agent 不存在或为内置 Agent（内置不可编辑）")
+    log.info("更新自定义 Agent id=%s name=%s", spec.id, spec.name)
+    return {"ok": True, "agent": spec.__dict__}
+
+
+@app.delete("/api/agents/{aid}")
+async def agent_delete(aid: str):
+    if not registry.unregister_agent(aid):
+        raise HTTPException(404, "agent 不存在或为内置 Agent（内置不可删除）")
+    log.info("删除自定义 Agent id=%s", aid)
+    return {"ok": True}
+
+
+# ---- MCP 服务注册（能力源管理，供 Agent 挂载）----
+@app.get("/api/mcp-servers")
+async def mcp_servers_list():
+    return {"servers": registry.all_servers()}
+
+
+@app.post("/api/mcp-servers")
+async def mcp_server_create(req: MCPServerRequest):
+    registry.all_servers()  # 确保缓存加载
+    err = registry.validate_server_payload(req.model_dump())
+    if err:
+        raise HTTPException(400, err)
+    s = registry.register_server(req.model_dump())
+    log.info("注册 MCP 服务 id=%s name=%s transport=%s", s.id, s.name, s.transport)
+    return {"ok": True, "server": s.safe_dict()}
+
+
+@app.delete("/api/mcp-servers/{sid}")
+async def mcp_server_delete(sid: str):
+    if not registry.unregister_server(sid):
+        raise HTTPException(404, "MCP 服务不存在或为内置服务（不可删除）")
+    log.info("删除 MCP 服务 id=%s", sid)
+    return {"ok": True}
+
+
+@app.post("/api/mcp-servers/{sid}/test")
+async def mcp_server_test(sid: str):
+    """连通性测试：实际建立 MCP 会话并列出工具。"""
+    s = registry.get_server(sid)
+    if not s:
+        raise HTTPException(404, "MCP 服务不存在")
+    from mcp_client import MCPBridge
+    bridge = MCPBridge(s.safe_dict())
+    try:
+        defs = await asyncio.wait_for(bridge.connect(), timeout=15)
+        return {"ok": True, "tools": [{"name": d["function"]["name"], "description": d["function"]["description"]} for d in defs]}
+    except Exception as e:
+        log.warning("MCP 连通测试失败 id=%s: %s", sid, e)
+        return JSONResponse(status_code=502, content={"error": str(e)[:300]})
+    finally:
+        try:
+            await bridge.close()
+        except Exception:
+            pass
+
+
+# ---- 内置工具清单（供新建 Agent 时勾选）----
+@app.get("/api/tools")
+async def builtin_tools():
+    return {"tools": [{"name": t["name"], "description": t["description"]} for t in TOOL_DEFS.values()]}
 
 
 @app.get("/.well-known/agent.json")

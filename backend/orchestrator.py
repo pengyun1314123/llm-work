@@ -78,16 +78,25 @@ def _tool_call_id() -> str:
     return "call-" + uuid.uuid4().hex[:12]
 
 
-def make_executor(bridge: MCPBridge | None, mcp_tool_names: set[str]):
-    """返回一个工具执行器：MCP 工具走协议，其余走内置。"""
+def make_executor(bridges: dict[str, MCPBridge], mcp_tool_names: set[str]):
+    """返回一个工具执行器：MCP 工具走协议（按服务路由），其余走内置。"""
     async def exec_tool(name: str, arguments: dict) -> str:
-        if bridge and name in mcp_tool_names:
+        b = bridges.get(name)
+        if b:
             try:
-                return await bridge.call(name, arguments)
+                return await b.call(name, arguments)
             except Exception as e:
                 return f"MCP 工具调用失败：{e}"
         return execute(name, arguments)
     return exec_tool
+
+
+async def _close_bridges(bridges: dict[str, MCPBridge]):
+    for b in bridges.values():
+        try:
+            await b.close()
+        except Exception:
+            pass
 
 
 async def run_agent(
@@ -167,9 +176,9 @@ async def run_agent(
     yield state_snapshot({"phase": "agent_selected", "agent": agent.id})
 
     use_provider = provider or agent.preferred_provider
-    use_model = model
-    # 智能选模：未显式指定模型时，按复杂度自动选（auto_model 由 app 层开启）
-    if auto_model and not provider and not model and _delegation_depth == 0:
+    use_model = model or agent.preferred_model or None
+    # 智能选模：未显式指定模型且 Agent 未配首选模型时，按复杂度自动选（auto_model 由 app 层开启）
+    if auto_model and not provider and not use_model and _delegation_depth == 0:
         decision = select_model(user_message, len(history or []))
         use_provider = decision["provider"]
         use_model = decision["model"]
@@ -183,23 +192,30 @@ async def run_agent(
     if agent.use_rag:
         tools = tools + [rag_search_tool_def()]
 
-    # 挂载 MCP 外部工具（失败降级：仅用内置工具）
-    bridge: MCPBridge | None = None
+    # 挂载 MCP 外部工具（失败降级：仅用内置工具）。支持多服务，按工具名路由到对应服务。
+    from registry import servers_for_agent
+    bridges: dict[str, MCPBridge] = {}  # tool_name -> bridge
     mcp_tool_names: set[str] = set()
+    mcp_defs: list[dict] = []
     if agent.use_mcp:
-        try:
-            bridge = MCPBridge()
-            mcp_defs = await bridge.connect()
+        for srv in servers_for_agent(agent):
+            srv_d = srv.safe_dict() if hasattr(srv, "safe_dict") else srv
+            try:
+                b = MCPBridge(srv_d)
+                defs = await b.connect()
+                for d_ in defs:
+                    bridges[d_["function"]["name"]] = b
+                mcp_defs += defs
+            except Exception as e:
+                log.warning("MCP 服务连接失败（跳过该服务）name=%s: %s", srv_d.get("name", "?"), e)
+        if mcp_defs:
             mcp_tool_names = {d["function"]["name"] for d in mcp_defs}
             tools = tools + mcp_defs
-            log.info("MCP 已连接 runId=%s tools=%s", run_id, sorted(mcp_tool_names))
+            log.info("MCP 工具挂载完成 runId=%s services=%s tools=%s", run_id,
+                     [b._server.get("name", "?") for b in set(bridges.values())], sorted(mcp_tool_names))
             yield state_snapshot({"phase": "mcp_connected", "tools": sorted(mcp_tool_names)})
-        except Exception as e:
-            log.warning("MCP 连接失败（降级为内置工具）runId=%s: %s", run_id, e)
-            yield custom("mcp_status", {"connected": False, "error": str(e)[:120]})
-            bridge = None
 
-    exec_tool = make_executor(bridge, mcp_tool_names)
+    exec_tool = make_executor(bridges, mcp_tool_names)
 
     async def delegate(target_id: str, task: str) -> str:
         """A2A 委派：递归调用目标 Agent，收集其文本输出作为结果。"""
@@ -290,8 +306,7 @@ async def run_agent(
             finish_trace(status="ERROR", agent_id=agent.id, user_id_val=user_id)
             yield run_error(thread_id, run_id, str(e))
             yield run_finished(thread_id, run_id)
-            if bridge:
-                await bridge.close()
+            await _close_bridges(bridges)
             return
 
         if text_msg_id:
@@ -318,8 +333,7 @@ async def run_agent(
             finish_trace(agent_id=agent.id, user_id_val=user_id)
             log.info("Agent 编排完成 runId=%s agent=%s provider=%s model=%s 回复长度=%d 轮次=%d", run_id, agent.id, use_provider, use_model or "default", len(assistant_text), _round + 1)
             yield run_finished(thread_id, run_id)
-            if bridge:
-                await bridge.close()
+            await _close_bridges(bridges)
             return
 
         # 4) 处理工具调用，收集本轮每条工具的结果
@@ -430,5 +444,4 @@ async def run_agent(
     log.warning("Agent 达到最大轮次 %d runId=%s agent=%s", max_rounds, run_id, agent.id)
     yield run_error(thread_id, run_id, "Agent 执行超过最大轮次")
     yield run_finished(thread_id, run_id)
-    if bridge:
-        await bridge.close()
+    await _close_bridges(bridges)
