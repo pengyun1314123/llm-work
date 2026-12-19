@@ -25,7 +25,7 @@ from observability import Tracer
 from a2a import delegate_tool_def, CARDS
 from a2ui import render_ui_tool_def, validate_component
 from routing_policy import select_model, estimate_tokens, estimate_cost, record_cost
-from rag import rag_search_tool_def, search as rag_search
+from rag import rag_search_tool_def, search as rag_search, list_titles as rag_list_titles
 from vision import describe_stream
 from plugins import enabled_prompt_addons
 
@@ -249,6 +249,20 @@ async def run_agent(
         mem_block = "\n".join(f"- {m}" for m in memories)
         system_prompt += f"\n\n以下是关于该用户的已知记忆，请酌情参考：\n{mem_block}"
         yield custom("memory_loaded", {"count": len(memories), "items": memories[:5]})
+    # 知识库清单注入（RAG 触发关键）：模型"看得见"库里有什么文档，才会主动检索
+    if agent.use_rag:
+        try:
+            kb = await asyncio.to_thread(rag_list_titles, user_id)
+            if kb["count"]:
+                titles = "、".join(f"《{t}》({n}段)" for t, n in kb["titles"].items())
+                system_prompt += (
+                    f"\n\n[用户私有知识库] 共 {kb['count']} 个片段：{titles}。"
+                    "当用户的问题可能与上述文档主题相关时（包括看似常识性的提问），"
+                    "请先调用 rag_search 工具检索知识库，再基于检索到的内容回答。"
+                )
+                yield custom("kb_loaded", {"chunks": kb["count"], "titles": list(kb["titles"].keys())})
+        except Exception as e:
+            log.warning("知识库清单读取失败（跳过注入）userId=%s: %s", user_id, e)
     messages: list[dict] = [{"role": "system", "content": system_prompt}]
     for h in (history or [])[-12:]:
         messages.append({"role": h["role"], "content": str(h.get("content", ""))})

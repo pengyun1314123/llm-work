@@ -157,12 +157,71 @@ def stats(user_id: str) -> dict:
     return {"user_id": user_id, "count": info.points_count, "collection": name}
 
 
+def list_titles(user_id: str) -> dict:
+    """知识库文档清单（标题 → 片段数）。
+
+    业内标准做法（Anthropic/OpenAI RAG 指南）：把知识库内容清单注入 system prompt，
+    模型"看得见"库里有什么，才会对相关问题主动发起检索——
+    否则工具描述再好，模型对常识类问题也倾向于直接回答而不调用检索。
+    """
+    name = _collection(user_id)
+    c = get_client()
+    if not c.collection_exists(name):
+        return {"count": 0, "titles": {}}
+    points, _ = c.scroll(collection_name=name, limit=1000, with_payload=True)
+    titles: dict[str, int] = {}
+    for p in points:
+        pl = p.payload or {}
+        if pl.get("user_id") != user_id:
+            continue
+        t = pl.get("title") or "未命名文档"
+        titles[t] = titles.get(t, 0) + 1
+    return {"count": sum(titles.values()), "titles": titles}
+
+
+# ---- 演示文档：知识库为空时播种，让 RAG 触发链路开箱可测 ----
+_DEMO_DOCS: list[tuple[str, str]] = [
+    (
+        "比亚迪汽车产品线速览",
+        "比亚迪乘用车产品体系分为四大板块。一、王朝网：秦（秦PLUS、秦L，紧凑级轿车）、"
+        "汉（中大型轿车，含DM-i插混与EV纯电）、唐（中型SUV）、宋（宋Pro、宋L、宋PLUS，紧凑级SUV）、"
+        "元（元UP、元PLUS，小型纯电SUV）。二、海洋网：海豚（小型纯电车）、海豹（中型纯电轿车，"
+        "含海豹06、海豹07）、海狮（海狮05、海狮07纯电SUV）、驱逐舰05（紧凑级插混轿车）。"
+        "三、高端品牌：腾势（D9 MPV、N7、N8、Z9）、方程豹（豹5、豹8硬派越野）、仰望（U8豪华越野、U9超跑）。"
+        "四、动力技术线：DM-i主打经济性插混、DM-p主打性能、EV纯电（e平台3.0），"
+        "2024年起部分车型搭载第五代DM技术，百公里亏电油耗低至2.9L。",
+    ),
+]
+
+
+def seed_demo_docs(user_id: str) -> int:
+    """知识库为空时播种演示文档（不覆盖已有文档）。返回入库文档数。"""
+    try:
+        if stats(user_id).get("count", 0) > 0:
+            return 0
+        n = 0
+        for title, text in _DEMO_DOCS:
+            try:
+                ingest(user_id, text, title)
+                n += 1
+            except Exception:
+                continue
+        return n
+    except Exception:
+        return 0
+
+
 def rag_search_tool_def() -> dict:
     return {
         "type": "function",
         "function": {
             "name": "rag_search",
-            "description": "从用户的私有知识库中检索相关文档片段。当用户问到文档、资料、知识库内容时使用。",
+            "description": (
+                "从用户的私有知识库中检索相关文档片段。"
+                "系统提示中若列出了用户知识库的文档清单，凡问题与清单主题相关"
+                "（即使看起来像普通常识问题），都必须先调用本工具检索、基于检索结果回答，"
+                "不要仅凭自身知识直接作答。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

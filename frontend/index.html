@@ -207,6 +207,15 @@
       <input id="orchInput" placeholder="例如：写一个关于春天的标题" style="width:100%">
     </div>
     <div class="orch-section">
+      <div class="orch-title">📚 我的私有知识库（RAG）<span id="kbStat" style="font-weight:400"></span></div>
+      <input id="kbTitle" placeholder="文档标题，例如：比亚迪产品手册" style="width:100%;margin-bottom:6px">
+      <textarea id="kbText" placeholder="粘贴文档全文后点入库。入库后向通用助理提问相关问题，会自动触发 rag_search 检索（回答中可看到 🔎 检索事件）" style="width:100%;height:70px;font-family:inherit"></textarea>
+      <div class="row" style="gap:6px;margin-top:6px">
+        <button class="ghost" onclick="kbIngest()">⬆ 入库</button>
+        <span id="kbMsg" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+    </div>
+    <div class="orch-section">
       <div class="orch-title">插件市场</div>
       <div id="orchPlugins" class="orch-plugins"></div>
     </div>
@@ -315,7 +324,30 @@ function onImagePicked(ev){
 let orchNodes=[], currentWorkflowId=null;
 function openOrchestrator(){
   document.getElementById("orchModal").classList.add("show");
-  renderOrchNodes(); loadPlugins(); loadWorkflows();
+  renderOrchNodes(); loadPlugins(); loadWorkflows(); loadKBStat();
+}
+// ===== 知识库（RAG）=====
+async function loadKBStat(){
+  if(!token) return;
+  try{ const j=await (await fetch(API+"/api/rag/stats",{headers:authHeaders()})).json();
+    document.getElementById("kbStat").textContent = j.count!==undefined ? `（已入库 ${j.count} 个片段）` : "";
+  }catch(e){}
+}
+async function kbIngest(){
+  const title=document.getElementById("kbTitle").value.trim()||"未命名文档";
+  const text=document.getElementById("kbText").value.trim();
+  const msg=document.getElementById("kbMsg");
+  if(!text){ msg.textContent="请先粘贴文档内容"; return; }
+  if(!token){ msg.textContent="请先登录"; return; }
+  msg.textContent="入库中…";
+  try{
+    const r=await fetch(API+"/api/rag/ingest",{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},
+      body:JSON.stringify({title,text})});
+    const j=await r.json();
+    if(j.ok){ msg.textContent=`✅ 入库成功：《${title}》切分 ${j.chunks} 个片段`; document.getElementById("kbText").value=""; }
+    else msg.textContent="入库失败："+(j.error||"未知错误");
+    loadKBStat();
+  }catch(e){ msg.textContent="网络错误："+e.message; }
 }
 function closeOrch(){ document.getElementById("orchModal").classList.remove("show"); }
 function addOrchNode(){

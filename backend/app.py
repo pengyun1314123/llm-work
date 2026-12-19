@@ -99,6 +99,18 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(decay_and_forget)
     except Exception as e:
         log.warning("记忆初始化/衰减失败（不影响服务启动）：%s", e)
+    # RAG：知识库为空的账号播种演示文档（让 RAG 触发链路开箱可测，不覆盖已有文档）
+    try:
+        from rag import seed_demo_docs
+        import memory as _mem_mod
+        demo_n = {}
+        for uid in _mem_mod._SEED_MEMORIES:
+            n = await asyncio.to_thread(seed_demo_docs, uid)
+            if n:
+                demo_n[uid] = n
+        log.info("RAG 演示文档播种：%s", demo_n if demo_n else "各账号知识库均已有文档，跳过")
+    except Exception as e:
+        log.warning("RAG 演示文档播种失败（不影响服务启动）：%s", e)
 
     async def _memory_decay_loop():
         """每 6 小时执行一次记忆遗忘维护（衰减 + 低权重删除）。"""
