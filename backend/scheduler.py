@@ -73,7 +73,8 @@ class PushBus:
 push_bus = PushBus()
 
 # MQ 桥接状态（app lifespan 的桥接线程维护；Redis 模式下 llmwork:notify:* → PushBus）
-mq_bridge_state = {"running": False, "started": 0.0, "messages": 0}
+# mode: stream（>=5.0 消费组）/ pubsub（<5.0 降级）
+mq_bridge_state = {"running": False, "started": 0.0, "messages": 0, "mode": ""}
 _schedules: dict[str, Schedule] = {}
 _scheduler_task: asyncio.Task | None = None
 

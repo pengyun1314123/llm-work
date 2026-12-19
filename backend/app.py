@@ -34,7 +34,7 @@ from observability import list_traces, get_trace
 from a2a import card_document
 from resume import RunStore, RunBuffer, BufferedEvent
 from routing_policy import cost_summary
-from store import store
+from store import store, STREAM_KEY, STREAM_GROUP
 import tasks as taskmgr
 import registry
 import rag
@@ -181,31 +181,59 @@ async def lifespan(app: FastAPI):
     # 存储层：Redis 优先，不可用降级内存
     log.info("存储后端：%s%s", store.backend,
              f"（Redis 不可用，降级内存：{store.error}）" if store.backend == "memory" else "")
-    # MQ 桥接：Redis Pub/Sub → 进程内 PushBus（后台线程收，call_soon_threadsafe 投递）
+    # MQ 桥接：Redis（Streams 消费组优先 / 服务端 <5.0 降级 Pub/Sub）→ 进程内 PushBus
+    # 后台线程收消息，call_soon_threadsafe 投递到事件循环里的 PushBus（/api/events 消费）
     if store.backend == "redis":
         _loop = asyncio.get_running_loop()
 
-        def _mq_bridge():
-            ps = store.subscribe_bridge()
-            if not ps:
-                return
-            scheduler.mq_bridge_state.update(running=True, started=time.time())
-            try:
-                for msg in ps.listen():
-                    if msg.get("type") != "pmessage":
-                        continue
-                    try:
-                        uid = str(msg.get("channel", "")).rsplit(":", 1)[-1]
-                        payload = json.loads(msg.get("data", "{}"))
-                        scheduler.mq_bridge_state["messages"] += 1
-                        _loop.call_soon_threadsafe(scheduler.push_bus.publish, uid, payload)
-                    except Exception:
-                        continue
-            finally:
-                scheduler.mq_bridge_state["running"] = False
+        def _deliver(uid: str, payload: dict) -> None:
+            scheduler.mq_bridge_state["messages"] += 1
+            _loop.call_soon_threadsafe(scheduler.push_bus.publish, uid, payload)
 
-        threading.Thread(target=_mq_bridge, daemon=True, name="mq-bridge").start()
-        log.info("MQ 桥接已启动（Redis Pub/Sub llmwork:notify:* → /api/events）")
+        if store.mq_mode == "stream":
+            def _mq_bridge_stream():
+                consumer = f"bridge-{os.getpid()}"
+                if not store.stream_bridge_init(consumer):
+                    return
+                scheduler.mq_bridge_state.update(running=True, started=time.time(), mode="stream")
+                try:
+                    while True:
+                        try:
+                            msgs = store.stream_bridge_consume(consumer)
+                        except Exception:
+                            time.sleep(1)  # Redis 抖动/重启：退避后继续（消息在流里不丢）
+                            continue
+                        for eid, uid, payload in msgs:
+                            _deliver(uid, payload)
+                            store.stream_ack([eid])  # 投递成功才 ack（at-least-once）
+                finally:
+                    scheduler.mq_bridge_state["running"] = False
+
+            threading.Thread(target=_mq_bridge_stream, daemon=True, name="mq-bridge-stream").start()
+            log.info("MQ 桥接已启动（Redis Streams 消费组 %s @ %s，持久化 at-least-once）",
+                     STREAM_GROUP, STREAM_KEY)
+        else:
+            def _mq_bridge():
+                ps = store.subscribe_bridge()
+                if not ps:
+                    return
+                scheduler.mq_bridge_state.update(running=True, started=time.time(), mode="pubsub")
+                try:
+                    for msg in ps.listen():
+                        if msg.get("type") != "pmessage":
+                            continue
+                        try:
+                            uid = str(msg.get("channel", "")).rsplit(":", 1)[-1]
+                            payload = json.loads(msg.get("data", "{}"))
+                            _deliver(uid, payload)
+                        except Exception:
+                            continue
+                finally:
+                    scheduler.mq_bridge_state["running"] = False
+
+            threading.Thread(target=_mq_bridge, daemon=True, name="mq-bridge").start()
+            log.info("MQ 桥接已启动（Redis Pub/Sub llmwork:notify:*；服务端 %s < 5.0 不支持 Streams，已降级）",
+                     store.redis_version or "未知版本")
     # 可恢复任务：处理跨重启遗留（AUTO_RESUME_TASKS=1 全局自动继续，否则按用户设置）
     _auto_resume = os.environ.get("AUTO_RESUME_TASKS", "0") in ("1", "true")
     try:
@@ -434,6 +462,8 @@ async def health():
         "status": "ok",
         "providers": {n: provider_ready(p) for n, p in PROVIDERS.items()},
         "store": store.backend,  # redis | memory（Redis 不可用自动降级）
+        "mqMode": store.mq_mode,  # stream（>=5.0）| pubsub（<5.0 降级）| bus（无 Redis）
+        "redisVersion": store.redis_version,
         "autoResume": os.environ.get("AUTO_RESUME_TASKS", "0") in ("1", "true"),
     }
 

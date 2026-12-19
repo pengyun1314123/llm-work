@@ -68,7 +68,7 @@
   .msglog{max-height:340px;overflow-y:auto;min-width:520px;flex:1}
   .msg{padding:7px 14px;border-bottom:1px solid var(--border);font-size:11.5px;line-height:1.6;font-family:ui-monospace,Menlo,monospace}
   .msg .t{color:var(--muted)}
-  .msg .via-r{color:var(--ok)} .msg .via-b{color:var(--warn)}
+  .msg .via-r{color:var(--ok)} .msg .via-p{color:var(--warn)} .msg .via-b{color:var(--warn)}
   .pc{min-width:380px;flex:1}
   .pc .row{padding:7px 14px;border-bottom:1px solid var(--border);font-size:12px;line-height:1.7}
   .pc .row .nm{font-weight:600}
@@ -158,8 +158,10 @@
       说明：<b>键管理</b>只允许操作 llmwork:* 前缀（我们创建的数据），编辑 string 整值替换、hash 支持整表/单字段、
       list/set 整表替换；未显式改 TTL 时保存会<b>保留原 TTL</b>（键设计均带 TTL，避免编辑后永生）。
       Redis 不可用时自动降级为内存数据的兜底查看（thread/task/setting，run 缓冲内存模式不落盘）。
-      <b>Topic</b>：我们只使用 Redis Pub/Sub 频道 llmwork:notify:{uid}（按用户一频道）+ 模式订阅 llmwork:notify:*；
-      Pub/Sub 即发即失不落盘，"消息状态"展示的是生产侧最近 100 条环形日志与计数器，而非历史堆积；
+      <b>Topic</b>：我们只使用一个 MQ 主题 llmwork:notify:{uid}（按用户路由），统一入口 store.notify()，
+      三级实现自动选择：<b>Redis ≥5.0 → Streams 消费组</b>（XADD 持久化 24h / maxlen 2000，历史 XRANGE 真实回放，
+      桥接崩溃遗留的 pending 重启后领回重投，at-least-once）；<b>&lt;5.0 → 自动降级 Pub/Sub</b>（即发即失，页面展示生产侧环形日志）；
+      <b>无 Redis → 进程内 PushBus</b>。上层业务与前端 /api/events 不感知底层实现，可无痛切换到 RabbitMQ 等。
       定时任务（proactive）是直连进程内 PushBus 的特殊生产者，不经 Redis，已在登记中单独标注。
     </div>
   </div>
@@ -365,20 +367,35 @@ function closeEditor(){ $("editorBox").style.display="none"; curKey=null; curDet
 
 function renderTopics(t){
   const be = t.backend;
+  const mode = t.mqMode || (be==="redis" ? "pubsub" : "bus");
+  const modeName = {stream:"Redis Streams 消费组（持久化）", pubsub:"Redis Pub/Sub（即发即失）", bus:"进程内 PushBus"}[mode] || mode;
   const live = t.live||{};
   // 实时频道 + 桥接 + PushBus 统计
   const chanRows = (live.channels||[]).map(c=>`<tr><td class="mono">${esc(c.channel)}</td><td>${c.subscribers}</td></tr>`).join("");
   const b = t.bridge||{};
+  const st = t.stream;
+  let streamCards = "";
+  if(mode==="stream" && st && !st.error){
+    streamCards = `
+      <div class="stat"><div class="k">Stream 长度（XLEN）</div><div class="v">${st.length} <small>maxlen ${st.maxlen} · TTL 24h</small></div></div>
+      <div class="stat"><div class="k">组 pending（未 ack）</div><div class="v" style="color:${st.pending>0?'var(--warn)':'var(--ok)'}">${st.pending??0}</div></div>
+      <div class="stat"><div class="k">消费组消费者</div><div class="v">${st.consumers??0} <small>${esc((st.consumerDetails||[]).map(c=>c.name).join(",")||"无")}</small></div></div>`;
+  }
+  const pubsubCards = (mode==="pubsub" && be==="redis") ? `
+      <div class="stat"><div class="k">活跃频道（PUBSUB CHANNELS）</div><div class="v">${(live.channels||[]).length} <small>NUMPAT ${live.numPat??0}</small></div></div>` : "";
   $("topicTop").innerHTML = `
     <div class="stats">
-      <div class="stat"><div class="k">桥接线程（psubscribe llmwork:notify:*）</div>
-        <div class="v">${b.healthy?'<span style="color:var(--ok)">健康</span>':'<span style="color:var(--bad)">未运行</span>'} <small>已转发 ${b.messages||0} 条</small></div></div>
-      <div class="stat"><div class="k">活跃频道（PUBSUB CHANNELS）</div><div class="v">${(live.channels||[]).length} <small>NUMPAT ${live.numPat??0}</small></div></div>
+      <div class="stat"><div class="k">MQ 模式（服务端 ${esc(t.redisVersion||"?")}，Streams 要求 ≥${esc(t.minStreamVersion||"5.0")}）</div>
+        <div class="v" style="font-size:14px">${mode==="stream"?'<span style="color:var(--ok)">✓ '+esc(modeName)+'</span>':esc(modeName)} <small>${esc(t.note||"")}</small></div></div>
+      <div class="stat"><div class="k">桥接线程</div>
+        <div class="v">${b.healthy?'<span style="color:var(--ok)">健康</span>':'<span style="color:var(--bad)">未运行</span>'} <small>${esc(b.mode||mode)} · 已转发 ${b.messages||0} 条</small></div></div>
+      ${streamCards}
+      ${pubsubCards}
       <div class="stat"><div class="k">PushBus 订阅（SSE 标签页）</div><div class="v">${t.pushBus.totalSubscribers} <small>${esc(Object.keys(t.pushBus.subscribers||{}).join(",")||"无")}</small></div></div>
-      <div class="stat"><div class="k">通知计数</div><div class="v">${t.notifyStats.published} <small>Redis ${t.notifyStats.viaRedis} / 总线 ${t.notifyStats.viaBus} · 投递 ${t.pushBus.delivered}${t.pushBus.dropped?(" · 丢弃 "+t.pushBus.dropped):""}</small></div></div>
+      <div class="stat"><div class="k">通知计数</div><div class="v">${t.notifyStats.published} <small>Streams ${t.notifyStats.viaStream||0} / PubSub ${t.notifyStats.viaPubsub||0} / 总线 ${t.notifyStats.viaBus||0} · 投递 ${t.pushBus.delivered}${t.pushBus.dropped?(" · 丢弃 "+t.pushBus.dropped):""}</small></div></div>
     </div>
-    ${(live.channels||[]).length?`<table style="margin-top:12px"><thead><tr><th>活跃频道</th><th>实时订阅者数（NUMSUB）</th></tr></thead><tbody>${chanRows}</tbody></table>`:""}
-    ${be!=="redis"?'<div class="empty err" style="padding:10px">内存降级模式：无 Redis Pub/Sub，通知全部走进程内 PushBus（via=bus）</div>':""}`;
+    ${(live.channels||[]).length?`<table style="margin-top:12px"><thead><tr><th>活跃频道（Pub/Sub 模式）</th><th>实时订阅者数（NUMSUB）</th></tr></thead><tbody>${chanRows}</tbody></table>`:""}
+    ${be!=="redis"?'<div class="empty err" style="padding:10px">无 Redis：通知全部走进程内 PushBus（via=bus），MQ 桥接不运行</div>':""}`;
 
   // 生产者 / 消费者登记
   let pc="";
@@ -400,9 +417,11 @@ function renderTopics(t){
 
   // 最近消息日志
   const msgs = t.recentMessages||[];
+  const viaName = {stream:"Streams 持久化", pubsub:"Pub/Sub", redis:"Redis MQ", bus:"进程内总线"};
+  const viaCls = {stream:"via-r", pubsub:"via-p", redis:"via-r", bus:"via-b"};
   $("msgCnt").textContent = msgs.length+" 条 · 累计发布 "+t.notifyStats.published;
   $("msgLog").innerHTML = msgs.length ? msgs.map(m=>`
-    <div class="msg"><span class="t">[${fmtTs(m.ts)}]</span> <span class="${m.via==="redis"?"via-r":"via-b"}">${m.via==="redis"?"Redis MQ":"进程内总线"}</span>
+    <div class="msg"><span class="t">[${fmtTs(m.ts)}]</span> <span class="${viaCls[m.via]||"via-r"}">${esc(viaName[m.via]||m.via)}</span>
     → ${esc(m.channel)} <span class="tag">${esc(m.type||"(无 type)")}</span><br>
     <span style="color:var(--muted)">${esc(JSON.stringify(m.payload).slice(0,180))}</span></div>`).join("")
     : '<div class="empty">还没有通知消息<br>跑一个工作流或后台任务（完成时会发 MQ 事件），就会出现在这里</div>';

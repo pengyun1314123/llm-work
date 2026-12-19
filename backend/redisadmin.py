@@ -9,8 +9,8 @@
      未显式传 TTL 时保留原 TTL（我们的键都设计带 TTL，避免编辑后变成永不过期）。
 2. Topic 状态 /api/redisadmin/topics：只查我们使用的 topic（llmwork:notify:{uid}）：
    - 生产者/消费者为代码内静态登记（含出处），实时订阅数来自 PUBSUB CHANNELS/NUMSUB；
-   - 消息状态：Pub/Sub 即发即失不落盘，所以展示的是生产侧最近 100 条环形日志
-     （store.notify_log）+ 计数器 + PushBus 投递统计，而非历史堆积。
+   - MQ 模式三级：Redis>=5.0 → Streams 消费组（持久化，历史 XRANGE 真实回放）；
+     <5.0 → Pub/Sub（即发即失，展示生产侧环形日志）；无 Redis → 进程内 PushBus。
 
 app.py 通过 include_router 挂载；鉴权：登录且 user.id == "admin"。
 """
@@ -39,6 +39,7 @@ FAMILIES = [
     ("llmwork:task:",    "string", "可恢复任务记录", "7 天"),
     ("llmwork:tasks:all", "set", "全部任务 id 索引（启动恢复扫描）", "不过期"),
     ("llmwork:setting:", "hash", "用户页面设置持久化", "30 天"),
+    ("llmwork:stream:",  "stream", "MQ 通知流（消费组 bridge，持久化历史）", "24 小时"),
 ]
 
 
@@ -66,6 +67,8 @@ def _family(key: str) -> str:
         return "task 任务"
     if key.startswith("llmwork:setting:"):
         return "setting 设置"
+    if key.startswith("llmwork:stream:"):
+        return "notify MQ 流"
     return "other"
 
 
@@ -432,9 +435,11 @@ TOPIC_PATTERNS = ["llmwork:notify:*"]
 
 TOPIC_REGISTRY = [{
     "name": "llmwork:notify:{uid}",
-    "kind": "Redis Pub/Sub channel（每个用户一个频道）",
+    "kind": "Redis MQ（生产统一走 store.notify）",
     "match": "llmwork:notify:*",
-    "purpose": "异步任务完成/失败、工作流结果等 MQ 通知（即发即失，不落盘）",
+    "purpose": "异步任务完成/失败、工作流结果等 MQ 通知。Redis>=5.0 走 Streams 消费组"
+               "（持久化 24h、积压可查、ack 重投 at-least-once）；<5.0 自动降级 Pub/Sub"
+               "（即发即失）；无 Redis 降级进程内 PushBus",
     "producers": [
         {"name": "chat 后台任务", "where": "app.execute_chat_run（notify_user=True）",
          "events": ["task_finished", "task_failed"]},
@@ -444,7 +449,8 @@ TOPIC_REGISTRY = [{
          "events": ["task_finished", "task_failed"]},
     ],
     "consumers": [
-        {"name": "MQ 桥接线程", "where": "app lifespan（psubscribe llmwork:notify:* → PushBus）"},
+        {"name": "MQ 桥接线程", "where": "app lifespan（stream: XREADGROUP 消费组 bridge；"
+                                        "pubsub: psubscribe llmwork:notify:* → PushBus）"},
         {"name": "前端 SSE 连接", "where": "/api/events（每个打开的对话页标签 = PushBus 一条订阅）"},
     ],
 }]
@@ -457,7 +463,7 @@ _SCHEDULER_PRODUCER = {
 
 @router.get("/topics")
 async def topics(user: User = Depends(_admin_user)):
-    """我们使用的 topic 状态：生产者/消费者登记 + 实时订阅数 + 最近消息日志。"""
+    """我们使用的 topic 状态：MQ 模式、生产者/消费者登记、实时状态、最近消息。"""
     live_channels = []
     num_pat = 0
     if store.backend == "redis":
@@ -472,10 +478,20 @@ async def topics(user: User = Depends(_admin_user)):
             live_channels = [{"error": str(e)[:120]}]
 
     bridge = dict(scheduler.mq_bridge_state)
-    # NUMPAT 含我们自己的 psubscribe（1 个桥接模式订阅；管理页探查不产生 psubscribe）
+    # 健康判定：stream 模式看桥接线程是否在消费；pubsub 模式还要有 psubscribe 注册
     if store.backend == "redis":
-        bridge["patternSubscriptions"] = num_pat
-        bridge["healthy"] = num_pat >= 1 and bridge.get("running")
+        if store.mq_mode == "stream":
+            bridge["healthy"] = bool(bridge.get("running"))
+        else:
+            bridge["patternSubscriptions"] = num_pat
+            bridge["healthy"] = num_pat >= 1 and bridge.get("running")
+
+    # 最近消息：stream 模式用真实持久化历史（XRANGE），pubsub/bus 模式用生产侧环形日志
+    stream = store.stream_info() if store.mq_mode == "stream" else None
+    if stream and stream.get("recent") is not None:
+        recent = stream["recent"]
+    else:
+        recent = list(reversed(list(store.notify_log)))
 
     reg = [dict(t) for t in TOPIC_REGISTRY]
     # 定时任务是直连 PushBus 的特殊生产者，单独标注
@@ -484,12 +500,15 @@ async def topics(user: User = Depends(_admin_user)):
 
     return {
         "backend": store.backend,
+        "mqMode": store.mq_mode,                       # stream | pubsub | bus
+        "redisVersion": store.redis_version,
+        "minStreamVersion": "5.0",                     # Streams 最低要求（评估降级用）
         "patterns": TOPIC_PATTERNS,
         "topics": reg,
+        "stream": stream,                              # stream 模式：长度/pending/消费者/历史
         "live": {
-            "channels": live_channels,
+            "channels": live_channels,                 # pubsub 模式的实时频道订阅
             "numPat": num_pat,
-            "note": "subscribers=实时 PUBSUB NUMSUB（桥接线程 1 个 psubscribe 不计入具体频道）",
         },
         "bridge": bridge,
         "pushBus": {
@@ -499,6 +518,9 @@ async def topics(user: User = Depends(_admin_user)):
             "dropped": scheduler.push_bus.dropped,
         },
         "notifyStats": dict(store.notify_stats),
-        "recentMessages": list(reversed(list(store.notify_log))),
-        "note": "Pub/Sub 即发即失不落盘：消息状态展示生产侧最近 100 条环形日志与计数，非历史堆积",
+        "recentMessages": recent,
+        "note": ("stream 模式：消息持久化在 Redis Stream（TTL 24h / maxlen 2000），"
+                 "此处历史为 XRANGE 真实回放，未 ack 的消息由桥接重启后领回重投"
+                 if store.mq_mode == "stream" else
+                 "Pub/Sub 即发即失不落盘：消息状态展示生产侧最近 100 条环形日志与计数，非历史堆积"),
     }

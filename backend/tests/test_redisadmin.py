@@ -150,11 +150,18 @@ def test_topics_shape(client, admin_headers):
     topic = t["topics"][0]
     assert topic["name"] == "llmwork:notify:{uid}"
     assert topic["match"] == "llmwork:notify:*"
+    # MQ 模式上报（stream/pubsub/bus + 最低版本要求）
+    assert t["mqMode"] in ("stream", "pubsub", "bus")
+    assert t["minStreamVersion"] == "5.0"
     # 生产者 / 消费者登记齐全
     assert len(topic["producers"]) >= 3          # chat 后台 / 工作流 / 启动恢复
     assert len(topic["producersExtra"]) >= 1     # 定时任务（直连 PushBus）
     assert len(topic["consumers"]) >= 2          # MQ 桥接 / SSE
     assert "patterns" in t and t["patterns"] == ["llmwork:notify:*"]
+    # stream 模式下有真实持久化历史（XRANGE）；否则为环形日志
+    if t["mqMode"] == "stream":
+        assert isinstance(t["stream"], dict) and "length" in t["stream"]
+        assert all(m["via"] == "stream" for m in t["recentMessages"])
 
 
 def test_topics_notify_observed(client, admin_headers):
@@ -168,7 +175,41 @@ def test_topics_notify_observed(client, admin_headers):
     msgs = t["recentMessages"]
     assert msgs and msgs[0]["type"] == "task_finished"
     assert msgs[0]["channel"] == "llmwork:notify:admin"
-    assert msgs[0]["via"] in ("redis", "bus")
+    assert msgs[0]["via"] in ("stream", "pubsub", "bus")
     if store.backend == "redis":
-        assert msgs[0]["via"] == "redis"  # Redis 在跑时走 MQ
-        assert t["live"]["numPat"] >= 1   # 桥接线程的 psubscribe 已注册
+        assert t["live"]["numPat"] >= 0   # stream 模式无 psubscribe；pubsub 模式 ≥1
+        if t["mqMode"] == "stream":
+            assert msgs[0]["via"] == "stream"      # 持久化进 Stream（XRANGE 可回放）
+            assert store.stream_info()["pending"] == 0   # 桥接已投递并 XACK
+
+
+# ---- MQ 版本探测与降级 ----
+
+def test_parse_redis_version():
+    from store import parse_redis_version, MIN_STREAM_VERSION
+    assert parse_redis_version("8.10.3") == (8, 10, 3)
+    assert parse_redis_version("7.2-rc1") == (7, 2)      # rc 后缀容忍
+    assert parse_redis_version("5.0.14") == (5, 0, 14)
+    assert parse_redis_version("garbage") == (0,)
+    assert parse_redis_version("5.0.0") >= MIN_STREAM_VERSION   # Streams 最低 5.0
+    assert parse_redis_version("4.0.14") < MIN_STREAM_VERSION
+
+
+def test_mq_mode_fallback_low_version(client):
+    """服务端 <5.0 → 自动降级 Pub/Sub；stream 接口返回 None。"""
+    if store.backend != "redis":
+        pytest.skip("当前是内存模式")
+    real_ver = store.redis_version
+    real_mode = store.mq_mode
+    try:
+        store._detect_mq_mode(version="4.0.14")   # 模拟老服务端
+        assert store.redis_version == "4.0.14"
+        assert store.mq_mode == "pubsub"
+        assert store.stream_info() is None   # stream 接口在降级模式不可用
+        before = len(store.notify_log)
+        store.notify("admin", {"type": "fallback_probe"})
+        assert store.notify_log[-1]["via"] == "pubsub"
+        assert len(store.notify_log) == before + 1
+    finally:
+        store._detect_mq_mode(version=real_ver)
+        assert store.mq_mode == real_mode

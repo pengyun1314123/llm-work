@@ -3,7 +3,7 @@
 多模型接入 + 内置多种 Agent + 对话框交互的全能助理。**S0–S5 完整可运行闭环**：
 意图路由 → Agent 执行 → 工具调用（内置/MCP/沙箱/RAG）→ 人工确认 → 多 Agent 协作 → 生成式 UI，
 全程 AG-UI 风格 SSE 事件流，支持断线续传、智能选模、成本控制、语音/图片、定时任务、插件与可视化编排。
-已具备长期记忆、JWT 多租户隔离、OpenTelemetry 可观测、Redis 存储分层（会话/任务跨重启，降级内存）与可恢复任务（工作流异步执行 + MQ 完成通知）、Redis 管理页（数据查看/编辑 + Topic 状态）。**39 个测试全通过**。
+已具备长期记忆、JWT 多租户隔离、OpenTelemetry 可观测、Redis 存储分层（会话/任务跨重启，降级内存）、可恢复任务（工作流异步执行 + MQ 完成通知，**MQ 为 Redis Streams 消费组，要求服务端 ≥5.0，低版本自动降级 Pub/Sub**）、Redis 管理页（数据查看/编辑 + Topic 状态）。**41 个测试全通过**。
 
 ## 架构
 
@@ -59,7 +59,7 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | **长期记忆**（mem0 + 本地 Qdrant，应用侧硬隔离） | P1/S2 | `backend/memory.py` |
 | **可恢复任务**（任务注册表：running/done/failed/interrupted；跨重启遗留任务启动恢复，`AUTO_RESUME_TASKS=1` 全局自动继续或按用户设置，页面可手动继续/放弃） | S3+ | `backend/tasks.py` `backend/store.py` |
 | **统一存储层 Redis 优先 + 内存降级**（会话/run 缓冲/任务/用户设置；Redis 不可用自动降级内存，health 上报后端状态） | S3+ | `backend/store.py` |
-| **后台异步任务 + MQ 通知**（工作流改为异步：立即返回 taskId，完成/失败经 Redis Pub/Sub → /api/events 推送前端 toast） | S3+ | `backend/app.py`（_run_workflow_bg） |
+| **后台异步任务 + MQ 通知**（工作流改为异步：立即返回 taskId，完成/失败经 MQ → /api/events 推送前端 toast。MQ 三级：**Redis ≥5.0 → Streams 消费组**（XADD 持久化 24h/maxlen 2000、桥接 XREADGROUP+XACK at-least-once、崩溃遗留 pending 重启领回重投）；**<5.0 → 自动降级 Pub/Sub**（即发即失）；**无 Redis → 进程内 PushBus**。上层统一 `store.notify()` 单入口，前端零感知可切换） | S3+ | `backend/store.py` `backend/app.py`（_run_workflow_bg） |
 | **记忆写入治理**（三层管线：启发式闸门 → mem0 LLM 语义抽取只存事实摘要（ADD/UPDATE/DELETE/NOOP 去重更新）→ 后台异步写入不阻塞回复；注入截断 120 字；单用户 200 条封顶按权重淘汰） | P1 | `backend/memory.py`（is_worth_memorizing/add_conversation/prune_over_cap） |
 | **记忆权重与遗忘**（种子画像初始化、使用强化 +0.15、半衰期 14 天衰减、低权重遗忘） | P1 | `backend/memory.py`（score/reinforce/decay_and_forget） |
 | **JWT 鉴权 + 多租户隔离** | P1/S3 | `backend/auth.py` `backend/app.py` |
@@ -110,7 +110,7 @@ cd /Users/apple/Desktop/gh_work/llm-work
 - `GET /api/debug/profile` / `GET /api/debug/memory` / `GET /api/debug/threads[/{tid}]` — 调试系统（用户档案/长期记忆权重详情/短期记忆与会话上下文结构体；仅登录用户，按用户隔离）
 - `GET /api/redisadmin/overview` / `GET /api/redisadmin/keys` / `GET /api/redisadmin/key` — Redis 管理概览 / 键列表（SCAN）/ 键详情（仅 admin；只允许 llmwork:* 前缀）
 - `PUT /api/redisadmin/key`（编辑：string 整值 / hash 整表或单字段 / list·set 整表；未显式传 TTL 时保留原 TTL）· `POST /api/redisadmin/key/ttl` · `DELETE /api/redisadmin/key` — 键编辑 / 改 TTL / 删除
-- `GET /api/redisadmin/topics` — Topic 状态（只查 llmwork:notify:{uid}：生产者/消费者代码登记、PUBSUB 实时订阅数、桥接与 PushBus 统计、生产侧最近 100 条消息环形日志）
+- `GET /api/redisadmin/topics` — Topic 状态（只查 llmwork:notify:{uid}：生产者/消费者代码登记、MQ 模式（stream/pubsub/bus + 服务端版本与 Streams 最低版本 5.0）、stream 模式下 XLEN/pending/消费者/真实历史 XRANGE、桥接与 PushBus 统计）
 - `GET /api/events` — 主动消息推送 SSE（定时任务推送 + 后台任务完成/失败 MQ 事件；支持 `?token=` 查询参数鉴权，供 EventSource 使用）
 - `GET /api/tasks[?status=]` / `POST /api/tasks/{id}/resume` / `POST /api/tasks/{id}/cancel` — 可恢复任务列表 / 手动继续 / 放弃
 - `GET/PUT /api/settings` — 用户设置（`resumeUnfinished`：重启后自动继续未完成任务，存 Redis）
@@ -124,10 +124,10 @@ cd /Users/apple/Desktop/gh_work/llm-work
 
 ```bash
 cd backend
-~/.local/bin/python3.11 -m pytest tests/ -q       # 39 passed（含真实 API 端到端）
+~/.local/bin/python3.11 -m pytest tests/ -q       # 41 passed（含真实 API 端到端）
 ```
 
-> **手动验收**：完整功能测试清单（S1–S12 共 122 项，含操作步骤、curl 命令与预期结果）见
+> **手动验收**：完整功能测试清单（S1–S12 共 124 项，含操作步骤、curl 命令与预期结果）见
 > [`docs/S0-S5测试清单.md`](docs/S0-S5测试清单.md)。
 
 ## 演示入口
@@ -162,10 +162,10 @@ backend/
   scheduler.py           定时任务 + 主动推送总线
   plugins/ + plugins.py  插件市场（声明式 manifest）
   workflows.py           可视化编排（工作流 DAG）
-  store.py               统一存储层（Redis 优先 + 内存降级：会话/run 缓冲/任务/设置/MQ Pub-Sub）
+  store.py               统一存储层（Redis 优先 + 内存降级：会话/run 缓冲/任务/设置；MQ 三级 stream≥5.0/pubsub/bus）
   tasks.py               可恢复任务注册表（状态机 + 启动恢复 + 手动继续/放弃）
   a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
-  tests/                 39 个测试
+  tests/                 41 个测试
 frontend/   对话页（index.html）+ Agent 后台（agents.html）+ 调试系统（debug.html）+ 知识库管理（kb.html）+ Redis 管理（redis.html）+ 验证规划（README.md）
 docs/       开源调研、特性清单与选型建议
 ```
@@ -203,14 +203,16 @@ docs/       开源调研、特性清单与选型建议
 | run 事件缓冲（断点续传帧） | `llmwork:run:{run_id}:frames/meta` | 24 小时 |
 | 任务记录 | `llmwork:task:{run_id}` | 7 天 |
 | 用户设置 | `llmwork:setting:{uid}` | 30 天 |
+| MQ 通知流（Streams） | `llmwork:stream:notify`（消费组 `bridge`，maxlen 2000） | 24 小时 |
 
-- 启动时 PING `redis://127.0.0.1:6379/0`（本机 Redis 8.10.3，easy-envs 编译版）；不可用**自动降级内存**，`/api/health` 的 `store` 字段上报当前后端（redis/memory）
-- **跨重启能力**（仅 Redis 后端）：会话消息、run 事件帧、任务记录全部保留——断点续传可在服务重启后凭 runId 回放（帧从 Redis 重建）
+- 启动时 PING `redis://127.0.0.1:6379/0`（本机 Redis 8.10.3，easy-envs 编译版）；不可用**自动降级内存**，`/api/health` 的 `store` 字段上报当前后端（redis/memory），`mqMode` 上报 MQ 模式（stream/pubsub/bus）
+- **MQ 版本要求（评估线）**：Redis Streams 需**服务端 ≥5.0**（2018-10 发布；XADD/XREADGROUP/消费组/XPENDING/XACK/XINFO 均为 5.0 引入；刻意不用 6.2+ 的 XAUTOCLAIM 以兼容 5.0）。启动自动探测版本：<5.0 降级 Pub/Sub，无 Redis 降级进程内总线，业务与前端零感知
+- **跨重启能力**（仅 Redis 后端）：会话消息、run 事件帧、任务记录全部保留——断点续传可在服务重启后凭 runId 回放（帧从 Redis 重建）；MQ 通知也持久化在 Stream（24h），管理页可查真实历史
 
 **任务模型**（`backend/tasks.py`）：
 
 - 同步交互（chat SSE）：客户端断开**不取消执行**（业内标准解耦执行与连接），可凭 runId 续传；进程重启才会遗留 `running` → 启动时标记 `interrupted`
-- 异步任务（工作流）：立即返回 taskId，后台执行，进度写任务记录，**完成/失败必发 MQ 事件**（Redis Pub/Sub `llmwork:notify:{uid}` → 桥接线程 → 进程内 PushBus → `/api/events` SSE → 前端 toast）
+- 异步任务（工作流）：立即返回 taskId，后台执行，进度写任务记录，**完成/失败必发 MQ 事件**（Redis Streams `llmwork:stream:notify`（<5.0 降级 Pub/Sub）→ 桥接线程消费+ack → 进程内 PushBus → `/api/events` SSE → 前端 toast）
 - **继续未完成任务由用户决定**：topbar【📋 任务】面板逐个 ▶继续 / ✕放弃；页面"重启后自动继续"开关存 Redis（`PUT /api/settings`）
 - **服务端配置**：环境变量 `AUTO_RESUME_TASKS=1` → 启动时自动继续全部遗留任务（优先级高于用户设置）
 
@@ -220,8 +222,8 @@ docs/       开源调研、特性清单与选型建议
 
 - 真实联网搜索工具（现 `web_search` 为模拟返回）
 - Langfuse / OTLP 远程 trace 导出（现落本地 JSONL）
-- 任务队列换 Redis Stream / Celery（现为 asyncio 后台任务 + Pub/Sub 通知，单进程内；多 worker 水平扩展需上真队列）
-- Pub/Sub 消息历史持久化（Pub/Sub 即发即失，现为生产侧最近 100 条进程内环形日志 + 计数器，重启清零；跨重启可查需换 Redis Stream）
+- 任务队列换 Celery / 独立 broker（**MQ 通知已升级为 Redis Streams 消费组**，持久化/积压可查/ack 重投；但后台执行本身仍是进程内 asyncio，多 worker 水平扩展需换真任务队列）
+- 换独立 RabbitMQ（当前 Streams 已满足"提示型通知"场景；确有跨服务强可靠消息（计费/邮件/回调）再引入，`store.notify()` 单入口 + 桥接单出口已预留切换缝隙，前端零改动）
 - 内置 4 个 Agent 的可视化编辑/删除（现为代码内置，仅自定义 Agent 可视化管理；如需可加"覆盖配置"层）
 - Qdrant 换 Server 独立部署模式（现为 local 嵌入式，单进程文件锁，不可双实例同时跑）
 - 接入真实 RAGFlow 知识库、语音 TTS 换云端高质量音色
