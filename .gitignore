@@ -240,6 +240,10 @@ backend/.traces/
 .DS_Store
 Thumbs.db
 
+# 后台运行产生的日志与临时输出
+nohup.out
+*.log.*
+
 __pycache__/
 *.pyc
 .pytest_cache/

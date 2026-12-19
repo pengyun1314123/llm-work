@@ -104,6 +104,9 @@ cd backend
 ~/.local/bin/python3.11 -m pytest tests/ -q       # 31 passed（含真实 API 端到端）
 ```
 
+> **手动验收**：完整功能测试清单（S0–S5 共 40+ 项，含操作步骤、curl 命令与预期结果）见
+> [`docs/S0-S5测试清单.md`](docs/S0-S5测试清单.md)。
+
 ## 演示入口
 
 - 前端右上角点击用户 chip 可登录（alice / bob，密码任意），验证多租户隔离。
