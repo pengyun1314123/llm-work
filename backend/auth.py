@@ -20,18 +20,29 @@ TTL = 7 * 24 * 3600
 class User:
     id: str
     name: str
+    password: str
 
 
-# 演示用户库（生产换数据库）
+# 演示用户库（生产换数据库 + 密码哈希存储）
+# 测试账号见 docs/S0-S5测试清单.md 与 README
 _USERS = {
-    "alice": User("alice", "Alice"),
-    "bob": User("bob", "Bob"),
+    "alice": User("alice", "Alice", "123456"),
+    "bob": User("bob", "Bob", "123456"),
+    "carol": User("carol", "Carol", "123456"),
+    "dave": User("dave", "Dave", "123456"),
+    "admin": User("admin", "管理员", "admin123"),
 }
 
 
 def authenticate(username: str, password: str) -> User | None:
-    """演示：任意密码通过，仅校验用户名存在。"""
-    return _USERS.get(username)
+    """演示账号密码校验（常量时间比较，防止时序侧信道）。"""
+    user = _USERS.get(username)
+    if not user or not password:
+        return None
+    import hmac
+    if not hmac.compare_digest(user.password.encode(), password.encode()):
+        return None
+    return user
 
 
 def issue_token(user: User) -> str:
@@ -46,7 +57,7 @@ def issue_token(user: User) -> str:
 def verify_token(token: str) -> User | None:
     try:
         payload = jwt.decode(token, SECRET, algorithms=[ALGO])
-        return User(payload["sub"], payload.get("name", payload["sub"]))
+        return User(payload["sub"], payload.get("name", payload["sub"]), "")
     except jwt.PyJWTError:
         return None
 

@@ -39,7 +39,7 @@ from fastapi import Header, Depends
 
 def current_user(authorization: str | None = Header(default=None)) -> User:
     u = user_from_header(authorization)
-    return u or User("anonymous", "anonymous")
+    return u or User("anonymous", "anonymous", "")
 
 
 def scoped_thread_id(user_id: str, thread_id: str) -> str:
@@ -101,6 +101,7 @@ class ChatRequest(BaseModel):
     runId: str | None = None  # 断点续传：传入已有 runId 从 Last-Event-ID 之后回放
     autoModel: bool = False  # 智能选模：按复杂度自动选 provider/model
     image: str | None = None  # 多模态：base64 图片（data URL 或纯 base64）
+    agentId: str | None = None  # 指定 Agent 对话（Agent 后台页点击卡片进入）
 
 
 class MemoryRequest(BaseModel):
@@ -314,6 +315,7 @@ async def chat(req: ChatRequest, request: Request, user: User = Depends(current_
                 run_id=run_id,
                 auto_model=req.autoModel,
                 image=req.image,
+                force_agent_id=req.agentId,
             ):
                 async with buf.cond:
                     buf.append(SSEEncoder.encode(event))

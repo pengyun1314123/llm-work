@@ -144,7 +144,7 @@ async def run_agent(
 
     # 1) 意图路由（带 span）；委派时强制指定目标 Agent
     if force_agent_id:
-        intent = {"agent_id": force_agent_id, "confidence": 1.0, "reason": "A2A 委派"}
+        intent = {"agent_id": force_agent_id, "confidence": 1.0, "reason": "指定 Agent（跳过意图路由）"}
     else:
         with tracer.span("intent_classification", input_message=user_message[:100]):
             intent = await route(user_message, history)

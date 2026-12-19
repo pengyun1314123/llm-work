@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent 后台 · 全能助理</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --text:#e6edf3; --muted:#8b949e;
+    --border:#30363d; --accent:#5b8cff; --accent2:#8b5cf6; --ok:#3fb950; --user:#1f6feb33;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;height:100vh;display:flex;flex-direction:column}
+  .topbar{height:52px;border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 20px;gap:12px;flex-shrink:0}
+  .topbar h1{font-size:14px;font-weight:500}
+  .topbar .sub{font-size:11px;color:var(--muted)}
+  .topbar .actions{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .chip{font-size:11px;padding:3px 9px;border-radius:12px;background:var(--panel2);color:var(--muted);border:1px solid var(--border)}
+  .chip.ok{color:var(--ok)}
+  .chip.bad{color:#f85149}
+  button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 12px;font-size:12px;font-family:inherit;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;color:#fff}
+  .wrap{flex:1;overflow-y:auto;padding:24px 32px}
+  .section-title{font-size:13px;color:var(--muted);margin:4px 0 14px;display:flex;align-items:center;gap:10px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:16px;max-width:1200px}
+  .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px;cursor:pointer;transition:transform .12s,border-color .12s,box-shadow .12s;display:flex;flex-direction:column;gap:10px;position:relative}
+  .card:hover{transform:translateY(-2px);border-color:var(--accent);box-shadow:0 6px 18px rgba(91,140,255,.15)}
+  .card-head{display:flex;align-items:center;gap:12px}
+  .avatar{width:42px;height:42px;border-radius:10px;background:linear-gradient(135deg,var(--accent),var(--accent2));display:flex;align-items:center;justify-content:center;font-size:19px;flex-shrink:0}
+  .card-name{font-size:15px;font-weight:600}
+  .card-id{font-size:11px;color:var(--muted);font-family:ui-monospace,Menlo,monospace}
+  .card-desc{font-size:12.5px;color:var(--muted);line-height:1.6;min-height:34px}
+  .badges{display:flex;flex-wrap:wrap;gap:6px}
+  .badge{font-size:10px;padding:2px 8px;border-radius:10px;border:1px solid var(--border);color:var(--muted);background:var(--panel2)}
+  .badge.on{color:var(--ok);border-color:rgba(63,185,80,.4)}
+  .badge.tool{color:#9fb3c8;border-color:rgba(159,179,200,.3)}
+  .card-foot{display:flex;align-items:center;justify-content:space-between;margin-top:auto;padding-top:8px;border-top:1px dashed var(--border)}
+  .model{font-size:11px;color:var(--muted)}
+  .go{font-size:12px;color:var(--accent);font-weight:500}
+  .card:hover .go{text-decoration:underline}
+  .empty{color:var(--muted);font-size:13px;padding:40px;text-align:center}
+  .hint{font-size:11px;color:var(--muted);margin-top:14px;line-height:1.7;max-width:1200px}
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>⚙️ Agent 后台</h1>
+    <span class="sub">已连接 Agent 卡片 · 点击卡片发起指定对话</span>
+    <div class="actions">
+      <span class="chip" id="dsChip">DeepSeek --</span>
+      <span class="chip" id="zpChip">智谱 --</span>
+      <button onclick="load()">🔄 刷新</button>
+      <button class="primary" onclick="location.href='index.html'">💬 回到对话页</button>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="section-title" id="count">已连接 Agent（加载中…）</div>
+    <div class="grid" id="grid"></div>
+    <div class="hint">
+      说明：点击任意卡片将跳转到对话页，并<b>跳过意图路由</b>直接使用该 Agent 对话（顶部 chip 显示"指定 → …"，点 ✕ 可退出指定）。
+      未登录时对话归属 anonymous；登录后（alice/bob/carol/dave，密码 123456）会话与记忆按用户隔离。
+    </div>
+  </div>
+<script>
+const API = "http://127.0.0.1:8000";
+const ICONS = {general:"🤖", coder:"👨‍💻", writer:"✍️", analyst:"📊"};
+
+function el(tag, cls, text){ const e=document.createElement(tag); if(cls)e.className=cls; if(text!==undefined)e.textContent=text; return e; }
+
+async function loadHealth(){
+  try{
+    const j=await (await fetch(API+"/api/health")).json();
+    const p=j.providers||{};
+    setChip("dsChip","DeepSeek",p.deepseek);
+    setChip("zpChip","智谱",p.zhipu);
+  }catch(e){
+    const c1=document.getElementById("dsChip"), c2=document.getElementById("zpChip");
+    [c1,c2].forEach(c=>{c.textContent="服务未连接";c.classList.add("bad");c.classList.remove("ok");});
+    document.getElementById("grid").innerHTML='<div class="empty">后端未连接（请先运行 ./start.sh）</div>';
+  }
+}
+function setChip(id,name,ready){
+  const c=document.getElementById(id);
+  c.textContent=name+(ready===true?" ✓":ready===false?" ✗":" --");
+  c.classList.toggle("ok",ready===true); c.classList.toggle("bad",ready===false);
+}
+
+async function load(){
+  await loadHealth();
+  const grid=document.getElementById("grid");
+  grid.innerHTML="";
+  let agents=[];
+  try{
+    const j=await (await fetch(API+"/api/agents")).json();
+    agents=j.agents||[];
+  }catch(e){ document.getElementById("count").textContent="已连接 Agent（加载失败）"; return; }
+  document.getElementById("count").textContent=`已连接 Agent（${agents.length} 个）`;
+  if(!agents.length){ grid.innerHTML='<div class="empty">暂无已注册 Agent</div>'; return; }
+  agents.forEach(a=>{
+    const card=el("div","card");
+    card.title="点击开始与 "+a.name+" 对话";
+    // 头部
+    const head=el("div","card-head");
+    head.appendChild(el("div","avatar",ICONS[a.id]||"🤖"));
+    const nameBox=el("div");
+    nameBox.appendChild(el("div","card-name",a.name));
+    nameBox.appendChild(el("div","card-id",a.id));
+    head.appendChild(nameBox);
+    card.appendChild(head);
+    // 描述
+    card.appendChild(el("div","card-desc",a.description||""));
+    // 能力徽章
+    const badges=el("div","badges");
+    const cap=[["MCP 外部工具",a.use_mcp],["A2A 委派",a.can_delegate],["A2UI 生成界面",a.use_a2ui],["RAG 知识库",a.use_rag]];
+    cap.forEach(([label,on])=>{ const b=el("span","badge"+(on?" on":""),(on?"✓ ":"")+label); badges.appendChild(b); });
+    (a.tools||[]).forEach(t=>badges.appendChild(el("span","badge tool","🔧 "+t)));
+    card.appendChild(badges);
+    // 底部
+    const foot=el("div","card-foot");
+    foot.appendChild(el("span","model","默认模型：" + (a.preferred_provider||"deepseek")));
+    foot.appendChild(el("span","go","开始对话 →"));
+    card.appendChild(foot);
+    card.onclick=()=>{ location.href="index.html?agent="+encodeURIComponent(a.id); };
+    grid.appendChild(card);
+  });
+}
+load();
+</script>
+</body>
+</html>

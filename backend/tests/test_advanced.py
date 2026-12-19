@@ -45,9 +45,10 @@ def test_a2a_delegate_tool():
 
 
 def test_auth_roundtrip():
-    u = authenticate("alice", "anything")
+    u = authenticate("alice", "123456")
     assert u and u.id == "alice"
-    assert authenticate("nobody", "x") is None
+    assert authenticate("alice", "wrong-password") is None  # 密码错误拒绝
+    assert authenticate("nobody", "x") is None              # 不存在用户拒绝
     tok = issue_token(u)
     back = verify_token(tok)
     assert back and back.id == "alice"

@@ -111,6 +111,7 @@ def agent_catalog() -> list[dict]:
             "use_mcp": a.use_mcp,
             "can_delegate": a.can_delegate,
             "use_rag": a.use_rag,
+            "use_a2ui": a.use_a2ui,
         }
         for a in AGENTS.values()
     ]

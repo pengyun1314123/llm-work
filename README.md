@@ -35,6 +35,9 @@ cd /Users/apple/Desktop/gh_work/llm-work
 
 浏览器打开 `frontend/index.html`（可直接双击打开，file:// 亦可，因为走本地 HTTP 后端）。
 
+**Agent 后台页**：打开 `frontend/agents.html`（或对话页顶栏【⚙️ Agent 后台】）查看已连接 Agent
+卡片列表（能力徽章 / 工具清单 / 默认模型），点击卡片即跳转对话页并指定该 Agent 对话（跳过意图路由）。
+
 > API Key 从 `~/.bash_profile` 的 `DEEPSEEKAPIKEY` / `ZAPIKEY` 自动读取（服务启动时加载），
 > 无需在代码或 .env 里写 key。key 绝不落盘到本工程。
 
@@ -109,7 +112,7 @@ cd backend
 
 ## 演示入口
 
-- 前端右上角点击用户 chip 可登录（alice / bob，密码任意），验证多租户隔离。
+- 前端右上角点击用户 chip 可登录，验证多租户隔离。**测试账号**：`alice` / `bob` / `carol` / `dave`（密码均为 `123456`）、`admin`（密码 `admin123`）。
 - **智能选模**：勾选 topbar 的"智能选模"，简单问题走 glm-4-flash、复杂问题走 deepseek-reasoner；点 💰 看成本。
 - **语音/图片**：composer 左侧 🎤 语音输入、🖼️ 上传图片走视觉模型；右侧 🔊 开启朗读。
 - **编排**：点 topbar 🧩 编排，添加节点排序、配置插件、保存并执行工作流。
@@ -135,7 +138,7 @@ backend/
   workflows.py           可视化编排（工作流 DAG）
   a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
   tests/                 31 个测试
-frontend/   交互式验证页面（index.html）+ 验证规划（README.md）
+frontend/   对话页（index.html）+ Agent 后台卡片页（agents.html）+ 验证规划（README.md）
 docs/       开源调研、特性清单与选型建议
 ```
 
