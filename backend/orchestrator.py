@@ -25,7 +25,8 @@ from observability import Tracer
 from a2a import delegate_tool_def, CARDS
 from a2ui import render_ui_tool_def, validate_component
 from routing_policy import select_model, estimate_tokens, estimate_cost, record_cost
-from rag import rag_search_tool_def, search as rag_search, list_titles as rag_list_titles
+from rag import rag_search_tool_def, list_titles as rag_list_titles, bound_kb_ids as rag_bound_kbs
+from rag import search_hybrid as rag_search_hybrid
 from vision import describe_stream
 from plugins import enabled_prompt_addons
 
@@ -249,18 +250,29 @@ async def run_agent(
         mem_block = "\n".join(f"- {m}" for m in memories)
         system_prompt += f"\n\n以下是关于该用户的已知记忆，请酌情参考：\n{mem_block}"
         yield custom("memory_loaded", {"count": len(memories), "items": memories[:5]})
-    # 知识库清单注入（RAG 触发关键）：模型"看得见"库里有什么文档，才会主动检索
+    # 知识库清单注入（RAG 触发关键）：模型"看得见"库里有什么，才会主动检索
     if agent.use_rag:
         try:
             kb = await asyncio.to_thread(rag_list_titles, user_id)
-            if kb["count"]:
-                titles = "、".join(f"《{t}》({n}段)" for t, n in kb["titles"].items())
+            bound = await asyncio.to_thread(rag_bound_kbs, user_id)
+            kb_titles = "、".join(f"《{t}》({n}段)" for t, n in kb["titles"].items())
+            remote_names = "、".join(f"「智谱:{b['name']}」" for b in bound)
+            if kb["count"] or remote_names:
+                parts = [p for p in (
+                    f"本地文档：{kb_titles}" if kb["count"] else "",
+                    f"远端知识库：{remote_names}" if remote_names else "",
+                ) if p]
                 system_prompt += (
-                    f"\n\n[用户私有知识库] 共 {kb['count']} 个片段：{titles}。"
-                    "当用户的问题可能与上述文档主题相关时（包括看似常识性的提问），"
-                    "请先调用 rag_search 工具检索知识库，再基于检索到的内容回答。"
+                    f"\n\n[用户知识库] 共 {kb['count']} 个本地片段。{'；'.join(parts)}。"
+                    "当用户的问题可能与上述知识库主题相关时（包括看似常识性的提问），"
+                    "请先调用 rag_search 工具检索知识库，再基于检索到的内容回答"
+                    "（检索结果会标注来源为本地或远端）。"
                 )
-                yield custom("kb_loaded", {"chunks": kb["count"], "titles": list(kb["titles"].keys())})
+                yield custom("kb_loaded", {
+                    "chunks": kb["count"],
+                    "titles": list(kb["titles"].keys()),
+                    "remote": [b["name"] for b in bound],
+                })
         except Exception as e:
             log.warning("知识库清单读取失败（跳过注入）userId=%s: %s", user_id, e)
     messages: list[dict] = [{"role": "system", "content": system_prompt}]
@@ -386,15 +398,19 @@ async def run_agent(
                 tool_trace_buf.append({"tool": name, "result": result[:120]})
                 continue
 
-            # RAG 知识库检索：按 user_id 检索私有文档
+            # RAG 知识库检索：本地私有库 + 已绑定智谱远端库（远端失败自动降级）
             if name == "rag_search":
                 query = arguments.get("query", "")
-                hits = await asyncio.to_thread(rag_search, user_id, query, 4)
+                hits = await asyncio.to_thread(rag_search_hybrid, user_id, query, 4)
                 result = "\n\n".join(
-                    f"[资料{i+1}·{h['title']}·相关度{h['score']}]\n{h['text']}"
+                    f"[资料{i+1}·{h['title']}·{'远端' if h.get('source') == 'remote' else '本地'}·相关度{h['score']}]\n{h['text']}"
                     for i, h in enumerate(hits)
                 ) or "知识库中没有检索到相关内容。"
-                yield custom("rag_results", {"query": query, "count": len(hits), "scores": [h["score"] for h in hits]})
+                yield custom("rag_results", {
+                    "query": query, "count": len(hits),
+                    "scores": [h["score"] for h in hits],
+                    "sources": [h.get("source", "local") for h in hits],
+                })
                 yield tool_result(call_id, _message_id(), result)
                 results_for_next_round.append((call_id, result))
                 tool_results_for_trace.append({"tool": name, "call_id": call_id, "result": result[:120]})

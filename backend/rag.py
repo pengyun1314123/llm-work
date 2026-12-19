@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import threading
@@ -98,7 +99,7 @@ def chunk_text(text: str, size: int = 500, overlap: int = 80) -> list[str]:
     return chunks
 
 
-def ingest(user_id: str, text: str, title: str = "") -> dict:
+def ingest(user_id: str, text: str, title: str = "", source: str = "manual") -> dict:
     """入库：切分 → 向量化 → upsert。返回入库片段数。"""
     chunks = chunk_text(text)
     if not chunks:
@@ -111,7 +112,8 @@ def ingest(user_id: str, text: str, title: str = "") -> dict:
         PointStruct(
             id=uuid.uuid4().hex,
             vector=vec,
-            payload={"user_id": user_id, "title": title, "text": ch, "chunk": i},
+            payload={"user_id": user_id, "title": title, "text": ch, "chunk": i,
+                     "source": source},
         )
         for i, (ch, vec) in enumerate(zip(chunks, vectors))
     ]
@@ -202,13 +204,261 @@ def seed_demo_docs(user_id: str) -> int:
         n = 0
         for title, text in _DEMO_DOCS:
             try:
-                ingest(user_id, text, title)
+                ingest(user_id, text, title, source="demo")
                 n += 1
             except Exception:
                 continue
         return n
     except Exception:
         return 0
+
+
+# =====================================================================
+# 知识库管理（参考 Dify/RAGFlow 业内最佳实践：文档卡片 + 片段级 CRUD +
+# 手动录入即时向量化 + 检索试验场 + 本地/远端多知识源）
+# =====================================================================
+
+def _scroll_all(user_id: str) -> list:
+    c = get_client()
+    name = _collection(user_id)
+    if not c.collection_exists(name):
+        return []
+    points, _ = c.scroll(collection_name=name, limit=1000, with_payload=True)
+    return [p for p in points if (p.payload or {}).get("user_id") == user_id]
+
+
+def list_documents(user_id: str) -> list[dict]:
+    """文档卡片列表：标题、片段数、字符数、来源（手动/文件/演示）。"""
+    by_title: dict[str, dict] = {}
+    for p in _scroll_all(user_id):
+        pl = p.payload or {}
+        t = pl.get("title") or "未命名文档"
+        d = by_title.setdefault(t, {"title": t, "chunks": 0, "chars": 0,
+                                    "source": pl.get("source", "manual")})
+        d["chunks"] += 1
+        d["chars"] += len(pl.get("text", ""))
+    return sorted(by_title.values(), key=lambda x: -x["chunks"])
+
+
+def list_chunks(user_id: str, title: str) -> list[dict]:
+    """某文档的片段列表（按 chunk 序号）。"""
+    out = []
+    for p in _scroll_all(user_id):
+        pl = p.payload or {}
+        if (pl.get("title") or "未命名文档") != title:
+            continue
+        out.append({
+            "id": str(p.id),
+            "text": pl.get("text", ""),
+            "chunk": pl.get("chunk", 0),
+            "source": pl.get("source", "manual"),
+        })
+    out.sort(key=lambda x: x["chunk"])
+    return out
+
+
+def add_chunk(user_id: str, title: str, text: str, source: str = "manual") -> dict:
+    """手动新增知识片段：即刻向量化入库（所见即所得）。"""
+    text = (text or "").strip()
+    if not text:
+        return {"ok": False, "error": "片段内容为空"}
+    _ensure_collection(user_id)
+    vec = embed([text])[0]
+    c = get_client()
+    existing = list_chunks(user_id, title)
+    pid = uuid.uuid4().hex
+    c.upsert(collection_name=_collection(user_id), points=[PointStruct(
+        id=pid, vector=vec,
+        payload={"user_id": user_id, "title": title, "text": text,
+                 "chunk": len(existing), "source": source},
+    )])
+    return {"ok": True, "id": pid, "chunks": len(existing) + 1}
+
+
+def update_chunk(user_id: str, point_id: str, text: str) -> dict:
+    """编辑片段：重新向量化后原位替换（Qdrant 向量不可原地改 → 删旧写新同 id）。"""
+    text = (text or "").strip()
+    if not text:
+        return {"ok": False, "error": "片段内容为空"}
+    c = get_client()
+    pts = c.retrieve(collection_name=_collection(user_id), ids=[point_id], with_payload=True)
+    if not pts:
+        return {"ok": False, "error": "片段不存在"}
+    pl = pts[0].payload or {}
+    if pl.get("user_id") != user_id:
+        return {"ok": False, "error": "无权操作该片段"}
+    vec = embed([text])[0]
+    c.delete(collection_name=_collection(user_id), points_selector=[point_id])
+    c.upsert(collection_name=_collection(user_id), points=[PointStruct(
+        id=point_id, vector=vec,
+        payload={**pl, "text": text, "source": pl.get("source", "manual")},
+    )])
+    return {"ok": True, "id": point_id}
+
+
+def delete_chunk(user_id: str, point_id: str) -> dict:
+    c = get_client()
+    pts = c.retrieve(collection_name=_collection(user_id), ids=[point_id], with_payload=True)
+    if not pts or (pts[0].payload or {}).get("user_id") != user_id:
+        return {"ok": False, "error": "片段不存在或无权操作"}
+    c.delete(collection_name=_collection(user_id), points_selector=[point_id])
+    return {"ok": True}
+
+
+def delete_document(user_id: str, title: str) -> dict:
+    """删除整个文档（其全部片段）。"""
+    pts = [p.id for p in _scroll_all(user_id)
+           if (p.payload or {}).get("title") == title]
+    if not pts:
+        return {"ok": False, "error": "文档不存在"}
+    get_client().delete(collection_name=_collection(user_id), points_selector=pts)
+    return {"ok": True, "deleted": len(pts)}
+
+
+# ---- 文件解析（md / txt / pdf 文本层；需要 OCR 的 pdf 不支持，直接报错提示）----
+
+def extract_text(filename: str, data: bytes) -> str:
+    """从上传文件提取纯文本。md/txt 按 UTF-8 解码；pdf 用 pypdf 抽取文本层。"""
+    name = (filename or "").lower()
+    if name.endswith(".pdf"):
+        from io import BytesIO
+        from pypdf import PdfReader
+        reader = PdfReader(BytesIO(data))
+        pages = []
+        for pg in reader.pages:
+            t = pg.extract_text() or ""
+            if t.strip():
+                pages.append(t)
+        text = "\n".join(pages)
+        if not text.strip():
+            raise ValueError("PDF 中没有可提取的文本层（可能是扫描件，需要 OCR，暂不支持）")
+        return text
+    if name.endswith((".md", ".markdown", ".txt", ".text")):
+        return data.decode("utf-8", errors="replace")
+    raise ValueError(f"不支持的文件类型：{name or '未知'}（支持 .md / .txt / .pdf）")
+
+
+def ingest_file(user_id: str, filename: str, data: bytes, title: str = "") -> dict:
+    """上传文件入库：解析 → 切分 → 向量化 → upsert。"""
+    text = extract_text(filename, data)
+    return ingest(user_id, text, title=title or filename, source="file")
+
+
+# ---- 远端知识库：智谱开放平台知识库（llm-application open API）----
+
+_ZHIPU_KB_BASE = "https://open.bigmodel.cn/api/llm-application/open"
+
+
+def _remote_headers() -> dict:
+    return {"Authorization": f"Bearer {_key()}", "Content-Type": "application/json"}
+
+
+def remote_list() -> list[dict]:
+    """列出智谱开放平台上的个人知识库（GET /knowledge）。"""
+    if not _key():
+        raise RuntimeError("ZAPIKEY 未配置，无法访问智谱知识库")
+    with httpx.Client(timeout=30) as client:
+        resp = client.get(f"{_ZHIPU_KB_BASE}/knowledge",
+                          params={"page": 1, "size": 50}, headers=_remote_headers())
+    if resp.status_code != 200:
+        raise RuntimeError(f"智谱知识库列表 HTTP {resp.status_code}: {resp.text[:200]}")
+    body = resp.json()
+    if body.get("code") not in (200, 2000000000, None):
+        raise RuntimeError(f"智谱知识库列表失败: {str(body.get('message'))[:200]}")
+    items = (body.get("data") or {}).get("list") or []
+    return [{
+        "id": it.get("id", ""),
+        "name": it.get("name", ""),
+        "description": it.get("description", ""),
+        "document_size": it.get("document_size", 0),
+        "word_num": it.get("word_num", 0),
+    } for it in items]
+
+
+def remote_retrieve(query: str, knowledge_ids: list[str], top_k: int = 4) -> list[dict]:
+    """检索智谱远端知识库（POST /knowledge/retrieve，混合检索）。"""
+    if not _key():
+        raise RuntimeError("ZAPIKEY 未配置，无法访问智谱知识库")
+    if not knowledge_ids:
+        return []
+    payload = {"query": query, "knowledge_ids": knowledge_ids,
+               "top_k": top_k, "recall_method": "mixed"}
+    with httpx.Client(timeout=60) as client:
+        resp = client.post(f"{_ZHIPU_KB_BASE}/knowledge/retrieve",
+                           json=payload, headers=_remote_headers())
+    if resp.status_code != 200:
+        raise RuntimeError(f"智谱知识库检索 HTTP {resp.status_code}: {resp.text[:200]}")
+    body = resp.json()
+    if body.get("code") not in (200, 2000000000, None):
+        raise RuntimeError(f"智谱知识库检索失败: {str(body.get('message'))[:200]}")
+    out = []
+    for it in body.get("data") or []:
+        meta = it.get("metadata") or {}
+        out.append({
+            "text": it.get("text", ""),
+            "title": meta.get("doc_name") or "智谱知识库",
+            "score": round(float(it.get("score", 0)), 4),
+            "source": "remote",
+        })
+    return out
+
+
+# ---- 远端知识库绑定（每用户；持久化 .traces/remote_kb.json）----
+
+_REMOTE_FILE = Path(__file__).parent / ".traces" / "remote_kb.json"
+
+
+def load_bindings() -> dict[str, list[dict]]:
+    if _REMOTE_FILE.exists():
+        try:
+            return json.loads(_REMOTE_FILE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def save_bindings(bindings: dict[str, list[dict]]) -> None:
+    trace_dir = _REMOTE_FILE.parent
+    if not trace_dir.exists():
+        trace_dir.mkdir()
+    _REMOTE_FILE.write_text(
+        json.dumps(bindings, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def bound_kb_ids(user_id: str) -> list[dict]:
+    """该用户已绑定的远端知识库 [{id, name}]。"""
+    return load_bindings().get(user_id, [])
+
+
+def set_bound_kbs(user_id: str, items: list[dict]) -> list[dict]:
+    """绑定远端知识库（items: [{id, name}]）。"""
+    bindings = load_bindings()
+    clean = [{"id": str(i.get("id", "")).strip(), "name": str(i.get("name", "")).strip()}
+             for i in items if str(i.get("id", "")).strip()]
+    bindings[user_id] = clean
+    save_bindings(bindings)
+    return clean
+
+
+def search_hybrid(user_id: str, query: str, top_k: int = 4) -> list[dict]:
+    """混合检索：本地私有库 + 已绑定的智谱远端库，合并取前 top_k。
+
+    业内做法（Dify 多知识源召回）：远端失败降级为仅本地，不阻塞主流程；
+    结果带 source 标注（local/remote），供引用溯源。
+    """
+    local = search(user_id, query, top_k=top_k)
+    for h in local:
+        h["source"] = "local"
+    remote: list[dict] = []
+    ids = [b["id"] for b in bound_kb_ids(user_id)]
+    if ids:
+        try:
+            remote = remote_retrieve(query, ids, top_k=top_k)
+        except Exception:
+            remote = []  # 远端降级：本地结果不受影响
+    merged = sorted(
+        local + remote, key=lambda h: -h.get("score", 0))
+    return merged[:top_k]
 
 
 def rag_search_tool_def() -> dict:

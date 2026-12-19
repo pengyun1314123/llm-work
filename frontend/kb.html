@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>知识库管理 · 全能助理</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --text:#e6edf3; --muted:#8b949e;
+    --border:#30363d; --accent:#5b8cff; --accent2:#8b5cf6; --ok:#3fb950; --bad:#f85149; --warn:#d29922;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;height:100vh;display:flex;flex-direction:column}
+  .topbar{height:52px;border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 20px;gap:12px;flex-shrink:0}
+  .topbar h1{font-size:14px;font-weight:500}
+  .topbar .sub{font-size:11px;color:var(--muted)}
+  .topbar .actions{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .chip{font-size:11px;padding:3px 9px;border-radius:12px;background:var(--panel2);color:var(--muted);border:1px solid var(--border)}
+  button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 12px;font-size:12px;font-family:inherit;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;color:#fff}
+  button.danger:hover{border-color:var(--bad);color:var(--bad)}
+  button.mini{padding:3px 9px;font-size:11px;border-radius:6px}
+  .wrap{flex:1;overflow-y:auto;padding:18px 28px}
+  /* 登录门 */
+  .gate{max-width:420px;margin:60px auto;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:26px;display:flex;flex-direction:column;gap:12px}
+  .gate h2{font-size:15px}
+  .gate p{font-size:12px;color:var(--muted);line-height:1.7}
+  .gate input{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 12px;font-size:13px;outline:none;width:100%}
+  .gate input:focus{border-color:var(--accent)}
+  .gate .err{color:var(--bad);font-size:12px;min-height:15px}
+  .gate .accounts{font-size:11px;color:var(--muted);font-family:ui-monospace,Menlo,monospace}
+  /* 统计条 */
+  .stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;max-width:1280px;margin-bottom:16px}
+  .stat{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 15px}
+  .stat .k{font-size:11px;color:var(--muted)}
+  .stat .v{font-size:19px;font-weight:600;margin-top:3px}
+  .stat .v small{font-size:11px;color:var(--muted);font-weight:400}
+  /* 三栏布局 */
+  .cols{display:flex;gap:14px;max-width:1280px;align-items:flex-start}
+  .col{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}
+  .col-src{flex:0 0 300px}
+  .col-docs{flex:0 0 300px}
+  .col-main{flex:1;min-width:0}
+  .col-head{padding:10px 14px;border-bottom:1px solid var(--border);font-size:12.5px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
+  .col-head .cnt{font-size:11px;color:var(--muted);font-weight:400}
+  .col-body{padding:12px 14px}
+  .subhead{font-size:11.5px;color:var(--muted);margin:0 0 7px}
+  .subhead.mt{margin-top:14px}
+  input,textarea,select{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12.5px;outline:none;font-family:inherit;width:100%}
+  input:focus,textarea:focus{border-color:var(--accent)}
+  textarea{resize:vertical;line-height:1.6}
+  .row{display:flex;gap:7px;align-items:center;margin-top:8px}
+  .msg{font-size:11.5px;color:var(--muted);min-height:14px;line-height:1.5}
+  .msg.ok{color:var(--ok)} .msg.bad{color:var(--bad)}
+  /* 上传区 */
+  .drop{border:1.5px dashed var(--border);border-radius:10px;padding:16px 12px;text-align:center;font-size:11.5px;color:var(--muted);cursor:pointer;transition:.15s;line-height:1.8}
+  .drop:hover,.drop.over{border-color:var(--accent);color:var(--text);background:var(--panel2)}
+  /* 文档卡片 */
+  .doc{border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:9px;cursor:pointer;transition:.15s;position:relative}
+  .doc:hover{border-color:var(--accent);background:var(--panel2)}
+  .doc.active{border-color:var(--accent);background:var(--panel2);box-shadow:0 0 0 1px var(--accent)}
+  .doc .t{font-size:12.5px;font-weight:600;word-break:break-all;padding-right:26px}
+  .doc .m{font-size:10.5px;color:var(--muted);margin-top:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .doc .del{position:absolute;top:8px;right:8px}
+  .badge{font-size:9.5px;padding:1px 7px;border-radius:9px;border:1px solid var(--border);color:var(--muted)}
+  .badge.file{color:#79b8ff;border-color:#1f6feb55}
+  .badge.manual{color:#d2a8ff;border-color:#8b5cf655}
+  .badge.demo{color:#7ee787;border-color:#28a74555}
+  .badge.remote{color:var(--warn);border-color:#d2992255}
+  /* 片段条目 */
+  .chunk{border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:9px;font-size:12px;line-height:1.7}
+  .chunk .meta{display:flex;gap:7px;align-items:center;margin-bottom:6px}
+  .chunk .meta .no{color:var(--accent2);font-family:ui-monospace,Menlo,monospace;font-size:11px}
+  .chunk .meta .ops{margin-left:auto;display:flex;gap:6px}
+  .chunk .text{white-space:pre-wrap;word-break:break-word;color:var(--text)}
+  .chunk textarea{min-height:80px;margin-top:6px}
+  /* 远端知识库卡片 */
+  .rkb{border:1px solid var(--border);border-radius:10px;padding:9px 11px;margin-bottom:8px;font-size:12px;display:flex;gap:8px;align-items:center}
+  .rkb .info{flex:1;min-width:0}
+  .rkb .n{font-weight:600;word-break:break-all}
+  .rkb .m{font-size:10.5px;color:var(--muted);margin-top:2px}
+  .rkb.bound{border-color:rgba(63,185,80,.45)}
+  .switch{position:relative;width:34px;height:18px;flex-shrink:0;cursor:pointer}
+  .switch input{display:none}
+  .switch .sl{position:absolute;inset:0;background:var(--panel2);border:1px solid var(--border);border-radius:12px;transition:.15s}
+  .switch .sl:before{content:"";position:absolute;width:12px;height:12px;left:2px;top:2px;border-radius:50%;background:var(--muted);transition:.15s}
+  .switch input:checked+.sl{background:#238636;border-color:#238636}
+  .switch input:checked+.sl:before{left:18px;background:#fff}
+  /* 检索试验场 */
+  .hit{border:1px solid var(--border);border-radius:10px;padding:9px 12px;margin-bottom:8px;font-size:12px;line-height:1.7}
+  .hit .hm{display:flex;gap:7px;align-items:center;margin-bottom:5px}
+  .hit .score{font-family:ui-monospace,Menlo,monospace;color:var(--ok);font-size:11px}
+  .hit .text{white-space:pre-wrap;word-break:break-word;color:var(--text)}
+  .empty{color:var(--muted);font-size:12.5px;padding:26px;text-align:center;line-height:1.8}
+  .hint{font-size:11px;color:var(--muted);margin-top:16px;line-height:1.8;max-width:1280px}
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <h1>📚 知识库管理</h1>
+    <span class="sub">文件导入（md / txt / pdf）· 手动片段 · 智谱远端知识库 · 检索试验场</span>
+    <div class="actions">
+      <span class="chip" id="userChip">👤 --</span>
+      <button onclick="loadAll()">🔄 刷新</button>
+      <button onclick="location.href='debug.html'">🔍 调试</button>
+      <button onclick="location.href='agents.html'">⚙️ Agent 后台</button>
+      <button class="primary" onclick="location.href='index.html'">💬 回到对话页</button>
+    </div>
+  </div>
+
+  <!-- 登录门 -->
+  <div class="wrap" id="gate" style="display:none">
+    <div class="gate">
+      <h2>📚 知识库管理</h2>
+      <p>管理你的私有知识库与远端知识源。知识库按账号隔离，先登录：</p>
+      <input id="lgUser" placeholder="用户名（alice / bob / carol / dave / admin）" value="alice">
+      <input id="lgPass" type="password" placeholder="密码（测试账号均为 123456）" value="">
+      <div class="err" id="lgErr"></div>
+      <button class="primary" onclick="doLogin()">登 录</button>
+      <div class="accounts">alice / bob / carol / dave / admin，密码均为 123456</div>
+    </div>
+  </div>
+
+  <!-- 主界面 -->
+  <div class="wrap" id="main" style="display:none">
+    <div class="stats" id="stats"></div>
+    <div class="cols">
+      <!-- 左栏：知识源 -->
+      <div class="col col-src">
+        <div class="col-head">📥 知识源</div>
+        <div class="col-body">
+          <div class="subhead">上传文件（.md / .txt / .pdf 文本层）</div>
+          <div class="drop" id="drop" onclick="document.getElementById('fileInput').click()">
+            点击选择 或 拖拽文件到此处<br><span style="font-size:10.5px">单文件 ≤ 20MB，pdf 需含文本层（扫描件不支持）</span>
+          </div>
+          <input type="file" id="fileInput" accept=".md,.markdown,.txt,.pdf" style="display:none" onchange="uploadFile(this.files[0])">
+          <div class="msg" id="upMsg"></div>
+
+          <div class="subhead mt">手动新增知识片段</div>
+          <input id="mTitle" placeholder="所属文档标题（如：比亚迪产品手册）">
+          <textarea id="mText" placeholder="片段内容，保存后即刻向量化入库" style="margin-top:7px;min-height:64px"></textarea>
+          <div class="row">
+            <button class="primary mini" onclick="addChunk()">＋ 入库</button>
+            <span class="msg" id="mMsg"></span>
+          </div>
+
+          <div class="subhead mt">远端知识库（智谱开放平台）</div>
+          <div id="remoteList"><div class="msg">加载中…</div></div>
+          <div class="msg" id="rMsg"></div>
+        </div>
+      </div>
+
+      <!-- 中栏：文档列表 -->
+      <div class="col col-docs">
+        <div class="col-head">🗂 文档列表 <span class="cnt" id="docCnt"></span></div>
+        <div id="docs" class="col-body"></div>
+      </div>
+
+      <!-- 右栏：片段 + 试验场 -->
+      <div class="col col-main">
+        <div class="col-head" id="chunkHead">📄 知识片段 <span class="cnt">左侧选择文档查看</span></div>
+        <div class="col-body" id="chunks"><div class="empty">从中间的文档列表选择一个文档<br>查看、编辑它的知识片段</div></div>
+
+        <div class="col-head" style="border-top:1px solid var(--border)">🧪 检索试验场 <span class="cnt">本地 + 已绑定远端，带分数与来源</span></div>
+        <div class="col-body">
+          <div class="row" style="margin-top:0">
+            <input id="qText" placeholder="输入测试问题，例如：比亚迪有哪些汽车种类？" style="flex:1">
+            <button class="primary mini" onclick="testSearch()">🔍 检索</button>
+          </div>
+          <div class="msg" id="qMsg"></div>
+          <div id="hits" style="margin-top:10px"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="hint">
+      💡 说明：片段保存 / 编辑 / 删除后都会<b>即刻向量化（智谱 embedding-3）并写回本地向量库</b>，对话中立即可被 rag_search 检索到；
+      绑定智谱远端知识库后，对话检索会<b>同时召回本地与远端</b>（结果标注来源，远端失败自动降级为仅本地）。
+      知识库按账号隔离（Qdrant 每用户独立 collection）。
+    </div>
+  </div>
+
+<script>
+const API = "http://127.0.0.1:8000";
+let token = localStorage.getItem("llmwork_token") || "";
+let currentDoc = null;          // 当前选中的文档标题
+let remoteKbs = [], boundIds = [];
+
+function authHeaders(){ return token ? {"Authorization":"Bearer "+token} : {}; }
+function $(id){ return document.getElementById(id); }
+function esc(s){ const d=document.createElement("div"); d.textContent=s==null?"":String(s); return d.innerHTML; }
+
+// ===== 登录 =====
+function init(){
+  if(token){ $("main").style.display="block"; $("gate").style.display="none"; whoami(); loadAll(); }
+  else{ $("gate").style.display="block"; $("main").style.display="none"; }
+}
+async function doLogin(){
+  $("lgErr").textContent="";
+  try{
+    const r=await fetch(API+"/api/login",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({username:$("lgUser").value.trim(),password:$("lgPass").value})});
+    if(!r.ok){ $("lgErr").textContent="登录失败：用户名或密码错误（HTTP "+r.status+"）"; return; }
+    const j=await r.json();
+    token=j.token; localStorage.setItem("llmwork_token",token);
+    init();
+  }catch(e){ $("lgErr").textContent="无法连接后端："+e.message; }
+}
+async function whoami(){
+  try{
+    const r=await fetch(API+"/api/debug/profile",{headers:authHeaders()});
+    if(r.status===401){ token=""; localStorage.removeItem("llmwork_token"); init(); return; }
+    const j=await r.json();
+    $("userChip").textContent="👤 "+j.user.name;
+  }catch(e){ $("userChip").textContent="👤 --"; }
+}
+
+// ===== 总览 =====
+async function loadAll(){ loadDocs(); loadRemote(); }
+
+async function loadDocs(){
+  try{
+    const r=await fetch(API+"/api/kb/documents",{headers:authHeaders()});
+    if(r.status===401){ token=""; localStorage.removeItem("llmwork_token"); init(); return; }
+    const j=await r.json();
+    renderStats(j);
+    renderDocs(j.documents||[]);
+  }catch(e){ $("docs").innerHTML='<div class="empty">加载失败：'+esc(e.message)+'</div>'; }
+}
+function renderStats(j){
+  const docs=(j.documents||[]).length, chunks=j.stats?.count??0;
+  $("stats").innerHTML=`
+    <div class="stat"><div class="k">本地文档</div><div class="v">${docs} <small>个</small></div></div>
+    <div class="stat"><div class="k">本地片段（已向量化）</div><div class="v">${chunks} <small>条</small></div></div>
+    <div class="stat"><div class="k">绑定远端知识库</div><div class="v">${boundIds.length} <small>个（智谱）</small></div></div>
+    <div class="stat"><div class="k">向量模型</div><div class="v" style="font-size:14px;line-height:1.5">智谱 embedding-3<br><small>Qdrant 本地持久化</small></div></div>`;
+}
+function srcBadge(s){ const m={file:["文件导入","file"],manual:["手动录入","manual"],demo:["演示数据","demo"],remote:["远端","remote"]};
+  const b=m[s]||["手动录入","manual"]; return `<span class="badge ${b[1]}">${b[0]}</span>`; }
+function renderDocs(docs){
+  $("docCnt").textContent=docs.length+" 个";
+  if(!docs.length){ $("docs").innerHTML='<div class="empty">还没有文档<br>从左侧上传文件或手动添加片段</div>'; return; }
+  $("docs").innerHTML=docs.map(d=>`
+    <div class="doc ${d.title===currentDoc?"active":""}" onclick="selectDoc('${esc(d.title).replace(/'/g,"&#39;")}')">
+      <div class="t">${esc(d.title)}</div>
+      <div class="m">${srcBadge(d.source)} <span>${d.chunks} 片段</span><span>${d.chars} 字</span></div>
+      <button class="mini danger del" onclick="event.stopPropagation();delDoc('${esc(d.title).replace(/'/g,"&#39;")}')">🗑</button>
+    </div>`).join("");
+}
+
+// ===== 文档片段 =====
+function selectDoc(title){
+  currentDoc=title;
+  $("chunkHead").innerHTML=`📄 ${esc(title)} <span class="cnt">编辑保存后自动重新向量化</span>`;
+  loadChunks();
+}
+async function loadChunks(){
+  if(!currentDoc) return;
+  try{
+    const r=await fetch(API+"/api/kb/chunks?title="+encodeURIComponent(currentDoc),{headers:authHeaders()});
+    const j=await r.json();
+    const cs=j.chunks||[];
+    if(!cs.length){ $("chunks").innerHTML='<div class="empty">该文档暂无片段</div>'; return; }
+    $("chunks").innerHTML=cs.map(c=>`
+      <div class="chunk" id="ck-${c.id}">
+        <div class="meta"><span class="no">#${c.chunk}</span> ${srcBadge(c.source)}
+          <span class="ops">
+            <button class="mini" onclick="editChunk('${c.id}')">✏️ 编辑</button>
+            <button class="mini danger" onclick="delChunk('${c.id}')">🗑</button>
+          </span></div>
+        <div class="text" id="ck-text-${c.id}">${esc(c.text)}</div>
+      </div>`).join("");
+  }catch(e){ $("chunks").innerHTML='<div class="empty">加载失败</div>'; }
+}
+function editChunk(id){
+  const textEl=$("ck-text-"+id), box=textEl.parentElement;
+  if(box.querySelector("textarea")) return;
+  const old=textEl.textContent;
+  const ta=document.createElement("textarea");
+  ta.value=old; textEl.replaceWith(ta);
+  const ops=box.querySelector(".ops");
+  ops.innerHTML=`<button class="mini primary" onclick="saveChunk('${id}')">💾 保存（重新向量化）</button>
+                 <button class="mini" onclick="loadChunks()">取消</button>`;
+}
+async function saveChunk(id){
+  const ta=$("ck-"+id).querySelector("textarea");
+  const msg=document.createElement("span"); msg.className="msg";
+  $("ck-"+id).querySelector(".ops").appendChild(msg);
+  msg.textContent="向量化中…";
+  try{
+    const r=await fetch(API+"/api/kb/chunks/"+id,{method:"PUT",headers:{...authHeaders(),"Content-Type":"application/json"},
+      body:JSON.stringify({text:ta.value})});
+    const j=await r.json();
+    if(j.ok){ msg.textContent="✅ 已保存并重新向量化"; setTimeout(loadChunks,600); loadDocs(); }
+    else msg.textContent="失败："+(j.error||"未知");
+  }catch(e){ msg.textContent="网络错误："+e.message; }
+}
+async function delChunk(id){
+  if(!confirm("删除这个片段？（将从向量库移除，不可恢复）")) return;
+  await fetch(API+"/api/kb/chunks/"+id,{method:"DELETE",headers:authHeaders()});
+  loadChunks(); loadDocs();
+}
+
+// ===== 文件上传 =====
+const drop=$("drop");
+["dragover","dragenter"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over");}));
+["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over");}));
+drop.addEventListener("drop",e=>{ const f=e.dataTransfer.files[0]; if(f) uploadFile(f); });
+async function uploadFile(file){
+  const msg=$("upMsg");
+  if(!file){ return; }
+  if(!token){ msg.className="msg bad"; msg.textContent="请先登录"; return; }
+  msg.className="msg"; msg.textContent="上传并解析中（pdf 可能较慢）…";
+  const fd=new FormData();
+  fd.append("file",file);
+  if(currentDoc) fd.append("title","");
+  try{
+    const r=await fetch(API+"/api/kb/upload",{method:"POST",headers:authHeaders(),body:fd});
+    const j=await r.json();
+    if(j.ok!==false && !j.error){
+      const title=j.title||file.name;
+      msg.className="msg ok"; msg.textContent=`✅ 入库成功：《${title}》切分 ${j.chunks} 个片段（已向量化）`;
+      loadDocs(); selectDoc(title);
+    }else{ msg.className="msg bad"; msg.textContent="入库失败："+(j.error||"未知错误"); }
+  }catch(e){ msg.className="msg bad"; msg.textContent="网络错误："+e.message; }
+}
+
+// ===== 手动片段 =====
+async function addChunk(){
+  const msg=$("mMsg");
+  const title=$("mTitle").value.trim()||"未命名文档";
+  const text=$("mText").value.trim();
+  if(!text){ msg.className="msg bad"; msg.textContent="请填写片段内容"; return; }
+  msg.className="msg"; msg.textContent="向量化入库中…";
+  try{
+    const r=await fetch(API+"/api/kb/chunks",{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},
+      body:JSON.stringify({title,text})});
+    const j=await r.json();
+    if(j.ok){ msg.className="msg ok"; msg.textContent=`✅ 已入库（文档现共 ${j.chunks} 个片段）`;
+      $("mText").value=""; loadDocs(); selectDoc(title); }
+    else{ msg.className="msg bad"; msg.textContent="失败："+(j.error||"未知"); }
+  }catch(e){ msg.className="msg bad"; msg.textContent="网络错误："+e.message; }
+}
+
+// ===== 文档删除 =====
+async function delDoc(title){
+  if(!confirm(`删除整个文档《${title}》及其全部片段？`)) return;
+  const r=await fetch(API+"/api/kb/document?title="+encodeURIComponent(title),{method:"DELETE",headers:authHeaders()});
+  const j=await r.json();
+  if(currentDoc===title){ currentDoc=null;
+    $("chunkHead").innerHTML="📄 知识片段 <span class='cnt'>左侧选择文档查看</span>";
+    $("chunks").innerHTML='<div class="empty">从中间的文档列表选择一个文档</div>'; }
+  loadDocs();
+}
+
+// ===== 远端知识库（智谱） =====
+async function loadRemote(){
+  const box=$("remoteList"), msg=$("rMsg");
+  try{
+    const r=await fetch(API+"/api/kb/remote",{headers:authHeaders()});
+    if(!r.ok){ const j=await r.json().catch(()=>({}));
+      box.innerHTML='<div class="msg bad">智谱知识库不可用：'+esc(j.error||("HTTP "+r.status))+'<br><span style="color:var(--muted)">需在智谱开放平台创建过知识库；不可用不影响本地功能</span></div>'; return; }
+    const j=await r.json();
+    remoteKbs=j.kbs||[]; boundIds=j.boundIds||[];
+    if(!remoteKbs.length){ box.innerHTML='<div class="msg">智谱账号下还没有知识库，可到 open.bigmodel.cn 控制台创建</div>'; renderStatsRefresh(); return; }
+    box.innerHTML=remoteKbs.map(k=>`
+      <div class="rkb ${boundIds.includes(k.id)?"bound":""}">
+        <div class="info"><div class="n">${esc(k.name)}</div>
+          <div class="m">${k.document_size??0} 文档 · ${k.word_num??0} 字</div></div>
+        <label class="switch"><input type="checkbox" ${boundIds.includes(k.id)?"checked":""}
+          onchange="toggleBind('${esc(k.id).replace(/'/g,"&#39;")}','${esc(k.name).replace(/'/g,"&#39;")}',this.checked)">
+          <span class="sl"></span></label>
+      </div>`).join("");
+    renderStatsRefresh();
+  }catch(e){ box.innerHTML='<div class="msg bad">加载失败：'+esc(e.message)+'</div>'; }
+}
+function renderStatsRefresh(){ loadDocs(); }
+async function toggleBind(id,name,on){
+  const msg=$("rMsg");
+  let items=[];
+  if(on) items=[...ragBoundFromDom(), {id,name}];
+  else items=ragBoundFromDom().filter(b=>b.id!==id);
+  msg.className="msg"; msg.textContent="更新绑定中…";
+  try{
+    const r=await fetch(API+"/api/kb/remote/bind",{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},
+      body:JSON.stringify({items})});
+    const j=await r.json();
+    if(j.ok){ msg.className="msg ok"; msg.textContent=on?`✅ 已绑定「${name}」，对话检索将同时召回远端`:`已解绑「${name}」`; boundIds=items.map(i=>i.id); loadRemote(); }
+    else{ msg.className="msg bad"; msg.textContent="失败："+(j.error||"未知"); }
+  }catch(e){ msg.className="msg bad"; msg.textContent="网络错误："+e.message; }
+}
+function ragBoundFromDom(){
+  // 从当前开关状态收集已绑定的远端库
+  const out=[];
+  document.querySelectorAll("#remoteList .rkb").forEach(el=>{
+    if(el.querySelector("input").checked){
+      const n=el.querySelector(".n").textContent;
+      const kb=remoteKbs.find(k=>k.name===n); if(kb) out.push({id:kb.id,name:kb.name});
+    }
+  });
+  return out;
+}
+
+// ===== 检索试验场 =====
+async function testSearch(){
+  const q=$("qText").value.trim(), msg=$("qMsg"), box=$("hits");
+  if(!q){ msg.className="msg bad"; msg.textContent="请输入测试问题"; return; }
+  msg.className="msg"; msg.textContent="检索中…"; box.innerHTML="";
+  try{
+    const r=await fetch(API+"/api/kb/search",{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},
+      body:JSON.stringify({query:q,top_k:5,include_remote:true})});
+    const j=await r.json();
+    if(j.error){ msg.className="msg bad"; msg.textContent="检索失败："+j.error; return; }
+    const hits=j.hits||[];
+    msg.className="msg ok"; msg.textContent=`命中 ${hits.length} 条（本地 ${hits.filter(h=>h.source==="local").length} / 远端 ${hits.filter(h=>h.source==="remote").length}）`;
+    box.innerHTML=hits.map((h,i)=>`
+      <div class="hit"><div class="hm">#${i+1} <span class="badge ${h.source==="remote"?"remote":"manual"}">${h.source==="remote"?"远端":"本地"}</span>
+        <span>${esc(h.title)}</span><span class="score">score ${h.score}</span></div>
+        <div class="text">${esc(h.text)}</div></div>`).join("") || '<div class="empty">没有命中内容</div>';
+  }catch(e){ msg.className="msg bad"; msg.textContent="网络错误："+e.message; }
+}
+
+init();
+</script>
+</body>
+</html>

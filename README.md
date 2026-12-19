@@ -64,7 +64,7 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | **智能选模 + 成本控制**（复杂度→模型，token/成本看板） | P1/S3 | `backend/routing_policy.py` |
 | **多 Agent 协作 A2A**（Agent Card + 委派） | P2/S4 | `backend/a2a.py` |
 | **生成式 UI A2UI**（声明式组件树） | P2/S4 | `backend/a2ui.py` + 前端渲染器 |
-| **RAG 知识库**（文档切分 + 智谱 embedding + Qdrant） | P2/S4 | `backend/rag.py` |
+| **RAG 知识库**（文档切分 + 智谱 embedding + Qdrant；本地/远端双知识源混合召回） | P2/S4 | `backend/rag.py` |
 | **代码沙箱**（AST 白名单 + 受限 builtins） | P2/S4 | `backend/sandbox.py` |
 | **语音输入 / 朗读**（Web Speech API） | P2/S5 | 前端 `index.html` |
 | **图片理解多模态**（glm-4v-flash） | P2/S5 | `backend/vision.py` |
@@ -97,6 +97,7 @@ cd /Users/apple/Desktop/gh_work/llm-work
 - `GET /api/traces` / `GET /api/traces/{id}` — 可观测 trace 查询
 - `GET /api/cost` — 成本看板（估算）
 - `POST /api/rag/ingest` / `POST /api/rag/search` / `GET /api/rag/stats` — RAG 知识库
+- `POST /api/kb/upload`（md/txt/pdf 文件导入）· `GET/PUT/DELETE /api/kb/chunks`（片段级 CRUD，编辑即重新向量化）· `GET /api/kb/documents` · `DELETE /api/kb/document` · `POST /api/kb/search`（检索试验场）· `GET /api/kb/remote` / `POST /api/kb/remote/bind`（智谱远端知识库绑定，rag_search 混合召回本地+远端）
 - `GET /api/events` — 主动消息推送 SSE（定时任务触发时推送）
 - `GET/POST /api/schedules` / `POST /api/schedules/{id}/toggle` / `DELETE /api/schedules/{id}` — 定时任务
 - `GET /api/plugins` / `POST /api/plugins/{id}/toggle` — 插件市场
@@ -137,14 +138,14 @@ backend/
   resume.py              断点续传事件缓冲
   routing_policy.py      智能选模 + 成本估算（数据 .traces/costs.jsonl）
   sandbox.py             代码沙箱
-  rag.py                 RAG 知识库（数据 .rag_data/）
+  rag.py                 RAG 知识库（数据 .rag_data/；文档/片段管理、文件解析、智谱远端库混合召回）
   vision.py              图片理解（glm-4v-flash）
   scheduler.py           定时任务 + 主动推送总线
   plugins/ + plugins.py  插件市场（声明式 manifest）
   workflows.py           可视化编排（工作流 DAG）
   a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
   tests/                 31 个测试
-frontend/   对话页（index.html）+ Agent 后台卡片页（agents.html）+ 调试系统（debug.html）+ 验证规划（README.md）
+frontend/   对话页（index.html）+ Agent 后台（agents.html）+ 调试系统（debug.html）+ 知识库管理（kb.html）+ 验证规划（README.md）
 docs/       开源调研、特性清单与选型建议
 ```
 

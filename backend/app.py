@@ -12,7 +12,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -664,6 +664,143 @@ async def rag_search_api(req: MemoryRequest, user: User = Depends(current_user))
 async def rag_stats(user: User = Depends(current_user)):
     try:
         return await asyncio.to_thread(rag.stats, user.id)
+    except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+# ---- 知识库管理（参考 Dify：文档卡片 + 片段 CRUD + 文件导入 + 远端知识源 + 检索试验场）----
+
+class KBChunkRequest(BaseModel):
+    title: str = "未命名文档"
+    text: str
+
+
+class KBSearchRequest(BaseModel):
+    query: str
+    top_k: int = 5
+    include_remote: bool = True
+
+
+class KBBindRequest(BaseModel):
+    items: list[dict] = Field(default_factory=list)  # [{id, name}]
+
+
+@app.post("/api/kb/upload")
+async def kb_upload(file: UploadFile = File(...), title: str = "", user: User = Depends(current_user)):
+    """上传文件入库：支持 .md / .txt / .pdf（可提取文本层的；扫描件需 OCR 不支持）。"""
+    try:
+        data = await file.read()
+        if len(data) > 20 * 1024 * 1024:
+            return JSONResponse(status_code=400, content={"error": "文件超过 20MB 限制"})
+        result = await asyncio.to_thread(rag.ingest_file, user.id, file.filename, data, title)
+        log.info("知识库文件入库 userId=%s file=%s chunks=%s", user.id, file.filename, result.get("chunks"))
+        return result
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    except Exception as e:
+        log.exception("知识库文件入库失败: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.get("/api/kb/documents")
+async def kb_documents(user: User = Depends(current_user)):
+    """文档卡片列表。"""
+    try:
+        docs = await asyncio.to_thread(rag.list_documents, user.id)
+        return {"userId": user.id, "documents": docs, "stats": await asyncio.to_thread(rag.stats, user.id)}
+    except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.get("/api/kb/chunks")
+async def kb_chunks(title: str, user: User = Depends(current_user)):
+    """某文档的片段列表。"""
+    try:
+        return {"title": title, "chunks": await asyncio.to_thread(rag.list_chunks, user.id, title)}
+    except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.post("/api/kb/chunks")
+async def kb_add_chunk(req: KBChunkRequest, user: User = Depends(current_user)):
+    """手动新增知识片段（即时向量化入库）。"""
+    try:
+        result = await asyncio.to_thread(rag.add_chunk, user.id, req.title, req.text)
+        return result
+    except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.put("/api/kb/chunks/{point_id}")
+async def kb_update_chunk(point_id: str, req: KBChunkRequest, user: User = Depends(current_user)):
+    """编辑片段：重新向量化后原位替换。"""
+    try:
+        result = await asyncio.to_thread(rag.update_chunk, user.id, point_id, req.text)
+        return result
+    except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.delete("/api/kb/chunks/{point_id}")
+async def kb_delete_chunk(point_id: str, user: User = Depends(current_user)):
+    try:
+        return await asyncio.to_thread(rag.delete_chunk, user.id, point_id)
+    except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.delete("/api/kb/document")
+async def kb_delete_document(title: str, user: User = Depends(current_user)):
+    try:
+        result = await asyncio.to_thread(rag.delete_document, user.id, title)
+        log.info("知识库文档删除 userId=%s title=%s result=%s", user.id, title, result)
+        return result
+    except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.post("/api/kb/search")
+async def kb_search(req: KBSearchRequest, user: User = Depends(current_user)):
+    """检索试验场：本地私有库（+已绑定远端库）混合检索，带分数与来源标注。"""
+    try:
+        if req.include_remote:
+            hits = await asyncio.to_thread(rag.search_hybrid, user.id, req.query, req.top_k)
+        else:
+            hits = await asyncio.to_thread(rag.search, user.id, req.query, req.top_k)
+            for h in hits:
+                h["source"] = "local"
+        return {"query": req.query, "hits": hits}
+    except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.get("/api/kb/remote")
+async def kb_remote_list(user: User = Depends(current_user)):
+    """智谱开放平台个人知识库列表（远端知识源候选）。"""
+    try:
+        kbs = await asyncio.to_thread(rag.remote_list)
+        bound = {b["id"] for b in rag.bound_kb_ids(user.id)}
+        return {"kbs": kbs, "boundIds": sorted(bound)}
+    except Exception as e:
+        log.exception("智谱远端知识库列表失败: %s", e)
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.post("/api/kb/remote/bind")
+async def kb_remote_bind(req: KBBindRequest, user: User = Depends(current_user)):
+    """绑定/解绑远端知识库（传空 items 即全部解绑）。绑定后 rag_search 会混合召回。"""
+    try:
+        items = await asyncio.to_thread(rag.set_bound_kbs, user.id, req.items)
+        log.info("远端知识库绑定更新 userId=%s bound=%s", user.id, [i["name"] for i in items])
+        return {"ok": True, "bound": items}
     except Exception as e:
         log.exception("接口处理失败（返回 502）: %s", e)
         return JSONResponse(status_code=502, content={"error": str(e)})
