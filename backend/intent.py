@@ -12,6 +12,9 @@ import re
 
 from config import AGENTS
 from gateway import GatewayError, chat_once
+from logging_setup import get_logger
+
+log = get_logger(__name__)  # intent
 
 ROUTER_PROMPT = """你是意图分类器。根据用户最后一句话，判断应该交给哪个助理处理。
 
@@ -59,11 +62,15 @@ async def route(message: str, history: list[dict] | None = None) -> dict:
             aid = data.get("agent_id", "general")
             if aid not in AGENTS:
                 aid = "general"
-            return {
+            result = {
                 "agent_id": aid,
                 "confidence": float(data.get("confidence", 0.8)),
                 "reason": str(data.get("reason", ""))[:40],
             }
-    except (GatewayError, Exception):
-        pass
-    return _rule_route(message)
+            log.debug("意图分类（模型）msg=%.60s -> %s", message[:60], result)
+            return result
+    except (GatewayError, Exception) as e:
+        log.warning("意图分类模型调用失败（降级为关键词规则）: %s", e)
+    result = _rule_route(message)
+    log.debug("意图分类（规则降级）msg=%.60s -> %s", message[:60], result)
+    return result

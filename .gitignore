@@ -231,6 +231,9 @@ backend/.mem0_data/
 backend/.rag_data/
 backend/.traces/
 
+# 运行日志（分级日志输出目录，按天滚动）
+backend/logs/
+
 # 通用临时 / 备份 / 编辑器交换文件
 *.tmp
 *.bak

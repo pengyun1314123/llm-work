@@ -123,6 +123,7 @@ cd backend
 ```
 backend/
   app.py / config.py / events.py / gateway.py / intent.py / tools.py
+  logging_setup.py       分级日志（logs/ 目录，按天滚动，保留 14 天）
   orchestrator.py        编排核心（HITL / 委派 / RAG / A2UI / 多模态 / 插件注入）
   mcp_client.py + mcp_server/tools_server.py   MCP 真工具
   memory.py              长期记忆（mem0 + 本地 Qdrant，数据 .mem0_data/）
@@ -144,8 +145,26 @@ docs/       开源调研、特性清单与选型建议
 
 ## 运行时数据（均已 gitignore）
 
-`backend/.mem0_data/`（记忆）、`.rag_data/`（向量库）、`.traces/`（trace/成本/调度/插件/工作流状态）。
+`backend/.mem0_data/`（记忆）、`.rag_data/`（向量库）、`.traces/`（trace/成本/调度/插件/工作流状态）、`backend/logs/`（分级日志）。
 临时文件与 `.workbuddy/`（工作记忆）也已排除，不会进 git。
+
+## 日志（参考业内惯例）
+
+日志由 `backend/logging_setup.py` 统一管理，输出到 `backend/logs/`，按天滚动、保留 14 天：
+
+| 文件 | 级别 | 用途 |
+|---|---|---|
+| `debug.log` | DEBUG+ | 全量细节，排查问题用（含消息摘要、意图分类细节） |
+| `app.log` | INFO+ | 业务主日志：登录、chat 链路、Agent 编排、LLM 调用、工具执行 |
+| `error.log` | ERROR+ | 仅错误 + 堆栈，告警巡检用 |
+| `access.log` | INFO | HTTP 访问日志（nginx 风格：IP "METHOD path" 状态 耗时 user） |
+
+关键设计（业内标准做法）：
+- **request_id 贯穿调用链**：中间件为每个请求生成 `req-xxx`（contextvars 透传），一条日志链可从收到请求一直串到 Agent 编排完成；响应头带 `X-Request-Id` 方便前端关联。
+- **统一格式**：`[时间] [级别] [模块] [文件:行号] [rid=...] 消息`。
+- **敏感信息不落盘**：密码、API key 不进日志；用户消息在 INFO 层只记长度，debug 层记 200 字摘要。
+- **第三方库降噪**：httpx/mem0/posthog/qdrant 等压到 WARNING，业务主日志不被 SDK 细节淹没。
+- **级别可调**：环境变量 `LOG_LEVEL=DEBUG` 覆盖默认 INFO。
 
 ## 下一步可选增强
 

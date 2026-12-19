@@ -19,6 +19,12 @@ from pydantic import BaseModel, Field
 
 from config import PROVIDERS, agent_catalog
 from events import SSEEncoder, run_error
+from logging_setup import setup_logging, get_logger, access_logger, new_request_id, set_request_id, reset_request_id
+
+# 日志初始化必须在最前面：后续模块的 getLogger 会挂到 root 上
+setup_logging()
+log = get_logger("app")
+
 from gateway import GatewayError, chat_once, provider_ready
 from orchestrator import run_agent, submit_confirmation
 from memory import search_facts, all_facts, add_fact
@@ -60,6 +66,7 @@ _run_store = RunStore()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    log.info("服务启动：provider=%s", {n: provider_ready(p) for n, p in PROVIDERS.items()})
     # 非交互 shell 不加载 .bash_profile，尝试从其中加载 API Key（仅读取，不写盘）
     for env_name in ("DEEPSEEKAPIKEY", "ZAPIKEY", "DEEPSEEK_API_KEY", "ZHIPU_API_KEY"):
         if os.environ.get(env_name):
@@ -80,6 +87,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         scheduler.stop_scheduler()
+        log.info("服务关闭")
 
 
 app = FastAPI(title="llm-work Agent Assistant", version="0.1.0", lifespan=lifespan)
@@ -90,6 +98,51 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ---- 访问日志 + request_id 中间件（业内标配：correlation id 贯穿调用链）----
+@app.middleware("http")
+async def access_log_middleware(request: Request, call_next):
+    rid = request.headers.get("x-request-id") or new_request_id()
+    token = set_request_id(rid)
+    start = time.perf_counter()
+    try:
+        # 从 Authorization 头解出用户（失败不影响请求），仅用于 access log 标注
+        uid = "-"
+        auth_header = request.headers.get("authorization")
+        if auth_header:
+            try:
+                u = user_from_header(auth_header)
+                uid = u.id if u else "invalid-token"
+            except Exception:
+                uid = "invalid-token"
+        response = await call_next(request)
+        duration_ms = (time.perf_counter() - start) * 1000
+        # SSE 长连接只记连接建立，避免刷屏
+        is_sse = response.media_type == "text/event-stream" if hasattr(response, "media_type") else False
+        access_logger().info(
+            '%s "%s %s" %s %.1fms user=%s%s',
+            request.client.host if request.client else "-",
+            request.method, request.url.path,
+            response.status_code, duration_ms, uid,
+            " [sse]" if is_sse else "",
+        )
+        response.headers["X-Request-Id"] = rid
+        if response.status_code >= 500:
+            log.error("HTTP %s %s -> %s (耗时 %.1fms)", request.method, request.url.path, response.status_code, duration_ms)
+        elif response.status_code >= 400:
+            log.warning("HTTP %s %s -> %s (耗时 %.1fms)", request.method, request.url.path, response.status_code, duration_ms)
+        return response
+    except Exception as e:
+        duration_ms = (time.perf_counter() - start) * 1000
+        access_logger().info(
+            '%s "%s %s" 500 %.1fms user=-', request.client.host if request.client else "-",
+            request.method, request.url.path, duration_ms,
+        )
+        log.exception("请求处理异常 %s %s (耗时 %.1fms): %s", request.method, request.url.path, duration_ms, e)
+        raise
+    finally:
+        reset_request_id(token)
 
 
 class ChatRequest(BaseModel):
@@ -145,7 +198,9 @@ class LoginRequest(BaseModel):
 async def login(req: LoginRequest):
     user = authenticate(req.username, req.password)
     if not user:
+        log.warning("登录失败 username=%s（密码不记日志）", req.username)
         raise HTTPException(401, "invalid credentials")
+    log.info("登录成功 username=%s -> userId=%s", req.username, user.id)
     return {"token": issue_token(user), "userId": user.id, "name": user.name}
 
 
@@ -246,11 +301,18 @@ async def chat(req: ChatRequest, request: Request, user: User = Depends(current_
     raw_thread = req.threadId or "thread-" + uuid.uuid4().hex[:12]
     thread_id = scoped_thread_id(user_id, raw_thread)
     thread = _threads.setdefault(thread_id, Thread(id=thread_id))
+    log.info(
+        "chat 收到请求 user=%s thread=%s provider=%s model=%s agentId=%s autoModel=%s image=%s msg_len=%d",
+        user_id, raw_thread, req.provider, req.model, req.agentId,
+        req.autoModel, "有" if req.image else "无", len(req.message),
+    )
+    log.debug("chat 消息内容 user=%s thread=%s text=%.200s", user_id, raw_thread, req.message)
 
     # 续传分支：runId 已存在 → 只回放，不重跑
     if req.runId and req.runId in _run_store:
         buf = _run_store.get(req.runId)
         if buf.owner != user_id:
+            log.warning("续传越权拒绝 user=%s runId=%s owner=%s", user_id, req.runId, buf.owner)
             raise HTTPException(403, "run belongs to another user")
         last_seq = request.headers.get("last-event-id", "0")
         try:
@@ -283,15 +345,20 @@ async def chat(req: ChatRequest, request: Request, user: User = Depends(current_
     run_id = req.runId or "run-" + uuid.uuid4().hex[:12]
     buf = _run_store.create(run_id, owner=user_id)
     history = list(thread.messages)
+    log.info("chat 新建 run user=%s runId=%s history_len=%d", user_id, run_id, len(history))
 
     async def produce():
         """后台执行：Agent 事件写入缓冲区，执行完标记 done。"""
         assistant_text = ""
+        _t0 = time.perf_counter()
         try:
             # 加载长期记忆（阻塞调用丢线程池）
             try:
                 memories = await asyncio.to_thread(search_facts, user_id, req.message, 5)
-            except Exception:
+                if memories:
+                    log.info("记忆加载 user=%s runId=%s count=%d", user_id, run_id, len(memories))
+            except Exception as e:
+                log.warning("记忆加载失败（降级为空）user=%s: %s", user_id, e)
                 memories = []
 
             async def memory_writer(uid, user_msg, assistant_msg):
@@ -327,6 +394,7 @@ async def chat(req: ChatRequest, request: Request, user: User = Depends(current_
                     if assistant_text:
                         thread.messages.append({"role": "assistant", "content": assistant_text})
         except Exception as e:
+            log.exception("chat 执行失败 runId=%s user=%s: %s", run_id, user_id, e)
             err = SSEEncoder.encode(run_error(thread_id, run_id, str(e)))
             async with buf.cond:
                 buf.append(err)
@@ -335,6 +403,10 @@ async def chat(req: ChatRequest, request: Request, user: User = Depends(current_
             async with buf.cond:
                 buf.mark_done()
                 buf.cond.notify_all()
+            log.info(
+                "chat 执行结束 runId=%s user=%s 回复长度=%d 耗时=%.1fs",
+                run_id, user_id, len(assistant_text), time.perf_counter() - _t0,
+            )
 
     task = asyncio.create_task(produce())
 
@@ -378,6 +450,7 @@ async def get_memory_facts(user: User = Depends(current_user)):
         facts = await asyncio.to_thread(all_facts, user.id)
         return {"userId": user.id, "facts": facts}
     except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
         return JSONResponse(status_code=502, content={"error": str(e)})
 
 
@@ -387,6 +460,7 @@ async def add_memory_fact(req: MemoryRequest, user: User = Depends(current_user)
         await asyncio.to_thread(add_fact, user.id, req.text)
         return {"ok": True, "userId": user.id}
     except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
         return JSONResponse(status_code=502, content={"error": str(e)})
 
 
@@ -396,6 +470,7 @@ async def search_memory(req: MemoryRequest, user: User = Depends(current_user)):
         facts = await asyncio.to_thread(search_facts, user.id, req.query, 5)
         return {"userId": user.id, "facts": facts}
     except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
         return JSONResponse(status_code=502, content={"error": str(e)})
 
 
@@ -406,6 +481,7 @@ async def rag_ingest(req: RAGIngestRequest, user: User = Depends(current_user)):
         result = await asyncio.to_thread(rag.ingest, user.id, req.text, req.title)
         return result
     except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
         return JSONResponse(status_code=502, content={"error": str(e)})
 
 
@@ -416,6 +492,7 @@ async def rag_search_api(req: MemoryRequest, user: User = Depends(current_user))
         hits = await asyncio.to_thread(rag.search, user.id, req.query, 5)
         return {"userId": user.id, "hits": hits}
     except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
         return JSONResponse(status_code=502, content={"error": str(e)})
 
 
@@ -424,6 +501,7 @@ async def rag_stats(user: User = Depends(current_user)):
     try:
         return await asyncio.to_thread(rag.stats, user.id)
     except Exception as e:
+        log.exception("接口处理失败（返回 502）: %s", e)
         return JSONResponse(status_code=502, content={"error": str(e)})
 
 

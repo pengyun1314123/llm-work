@@ -18,6 +18,7 @@ from events import (
 )
 from gateway import GatewayError, chat_stream
 from intent import route
+from logging_setup import get_logger
 from tools import execute, needs_confirmation, tools_for_agent
 from mcp_client import MCPBridge
 from observability import Tracer
@@ -27,6 +28,8 @@ from routing_policy import select_model, estimate_tokens, estimate_cost, record_
 from rag import rag_search_tool_def, search as rag_search
 from vision import describe_stream
 from plugins import enabled_prompt_addons
+
+log = get_logger(__name__)  # orchestrator
 
 # run_id -> 人工确认的可等待信号
 _confirm_waiters: dict[str, asyncio.Future] = {}
@@ -106,6 +109,11 @@ async def run_agent(
     run_id = run_id or "run-" + uuid.uuid4().hex[:12]
     if _delegation_depth == 0:
         _confirm_responses.pop(run_id, None)
+    log.info(
+        "Agent 编排开始 runId=%s user=%s thread=%s depth=%d force_agent=%s auto_model=%s image=%s msg=%.100s",
+        run_id, user_id, thread_id, _delegation_depth, force_agent_id, auto_model,
+        "有" if image else "无", user_message,
+    )
 
     yield run_started(thread_id, run_id)
 
@@ -145,10 +153,15 @@ async def run_agent(
     # 1) 意图路由（带 span）；委派时强制指定目标 Agent
     if force_agent_id:
         intent = {"agent_id": force_agent_id, "confidence": 1.0, "reason": "指定 Agent（跳过意图路由）"}
+        log.info("意图路由（强制指定）runId=%s agent=%s", run_id, force_agent_id)
     else:
         with tracer.span("intent_classification", input_message=user_message[:100]):
             intent = await route(user_message, history)
     agent = AGENTS.get(intent["agent_id"], AGENTS["general"])
+    log.info(
+        "意图路由完成 runId=%s agent=%s confidence=%s reason=%s",
+        run_id, intent["agent_id"], intent.get("confidence"), intent.get("reason"),
+    )
     yield custom("intent", intent)
     yield custom("agent", {"id": agent.id, "name": agent.name})
     yield state_snapshot({"phase": "agent_selected", "agent": agent.id})
@@ -160,6 +173,7 @@ async def run_agent(
         decision = select_model(user_message, len(history or []))
         use_provider = decision["provider"]
         use_model = decision["model"]
+        log.info("智能选模 runId=%s provider=%s model=%s 依据=%s", run_id, use_provider, use_model, decision.get("reason", ""))
         yield custom("model_selected", decision)
     tools = tools_for_agent(agent.tools)
     if agent.can_delegate:
@@ -178,8 +192,10 @@ async def run_agent(
             mcp_defs = await bridge.connect()
             mcp_tool_names = {d["function"]["name"] for d in mcp_defs}
             tools = tools + mcp_defs
+            log.info("MCP 已连接 runId=%s tools=%s", run_id, sorted(mcp_tool_names))
             yield state_snapshot({"phase": "mcp_connected", "tools": sorted(mcp_tool_names)})
         except Exception as e:
+            log.warning("MCP 连接失败（降级为内置工具）runId=%s: %s", run_id, e)
             yield custom("mcp_status", {"connected": False, "error": str(e)[:120]})
             bridge = None
 
@@ -188,7 +204,9 @@ async def run_agent(
     async def delegate(target_id: str, task: str) -> str:
         """A2A 委派：递归调用目标 Agent，收集其文本输出作为结果。"""
         if target_id not in AGENTS or _delegation_depth >= 2:
+            log.warning("A2A 委派拒绝 from=%s target=%s depth=%d", agent.id, target_id, _delegation_depth)
             return f"无法委派给 {target_id}（不存在或层级过深）"
+        log.info("A2A 委派开始 from=%s to=%s task=%.100s", agent.id, target_id, task)
         yield_note = {"delegated_to": target_id, "from": agent.id, "task": task[:100]}
         # 通过自定义事件通知前端发生了委派
         sub_text = ""
@@ -256,6 +274,9 @@ async def run_agent(
                 elif kind == "finish":
                     finish_reason = chunk["reason"]
             # 记录 LLM span
+            log.debug("LLM 第 %d 轮完成 runId=%s agent=%s provider=%s model=%s 输出字符=%d finish=%s 耗时=%.1fs",
+                      _round + 1, run_id, agent.id, use_provider, use_model or "default",
+                      len(assistant_text), finish_reason, time.time() - _llm_start)
             tracer.spans.append({
                 "span_id": uuid.uuid4().hex[:16], "trace_id": tracer.trace_id, "name": "llm_call",
                 "start": round(_llm_start, 3),
@@ -265,6 +286,7 @@ async def run_agent(
                 "status": "OK",
             })
         except GatewayError as e:
+            log.error("LLM 调用失败 runId=%s agent=%s provider=%s model=%s: %s", run_id, agent.id, use_provider, use_model or "default", e)
             finish_trace(status="ERROR", agent_id=agent.id, user_id_val=user_id)
             yield run_error(thread_id, run_id, str(e))
             yield run_finished(thread_id, run_id)
@@ -294,6 +316,7 @@ async def run_agent(
             yield custom("cost", cost_rec)
 
             finish_trace(agent_id=agent.id, user_id_val=user_id)
+            log.info("Agent 编排完成 runId=%s agent=%s provider=%s model=%s 回复长度=%d 轮次=%d", run_id, agent.id, use_provider, use_model or "default", len(assistant_text), _round + 1)
             yield run_finished(thread_id, run_id)
             if bridge:
                 await bridge.close()
@@ -381,12 +404,18 @@ async def run_agent(
                 approved = bool(ok and answer and answer["approved"])
                 if not approved:
                     result = "用户拒绝了此工具调用，请说明已取消，不要编造结果。"
+                    log.info("人工确认被拒绝 runId=%s tool=%s callId=%s", run_id, name, call_id)
                     yield custom("confirmation_result", {"toolCallId": call_id, "approved": False})
                 else:
+                    _t_tool = time.time()
                     result = await exec_tool(name, arguments)
+                    log.info("工具执行完成（人工批准后）runId=%s tool=%s 耗时=%.1fs result=%.120s", run_id, name, time.time() - _t_tool, result[:120])
                     yield custom("confirmation_result", {"toolCallId": call_id, "approved": True})
             else:
+                _t_tool = time.time()
+                log.info("工具执行开始 runId=%s tool=%s args=%.150s", run_id, name, json.dumps(arguments, ensure_ascii=False)[:150])
                 result = await exec_tool(name, arguments)
+                log.info("工具执行完成 runId=%s tool=%s 耗时=%.1fs result=%.120s", run_id, name, time.time() - _t_tool, result[:120])
 
             yield tool_result(call_id, _message_id(), result)
             results_for_next_round.append((call_id, result))
@@ -398,6 +427,7 @@ async def run_agent(
             messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
 
     finish_trace(status="MAX_ROUNDS", agent_id=agent.id, user_id_val=user_id)
+    log.warning("Agent 达到最大轮次 %d runId=%s agent=%s", max_rounds, run_id, agent.id)
     yield run_error(thread_id, run_id, "Agent 执行超过最大轮次")
     yield run_finished(thread_id, run_id)
     if bridge:

@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from gateway import GatewayError, chat_once
+from logging_setup import get_logger
+
+log = get_logger(__name__)  # scheduler
 
 _SCHED_FILE = Path(__file__).parent / ".traces" / "schedules.json"
 
@@ -142,6 +145,7 @@ def _due(s: Schedule, now: datetime) -> bool:
 
 async def _execute(s: Schedule):
     """执行一次任务：调用模型生成内容，推送给订阅者。"""
+    log.info("定时任务开始执行 id=%s name=%s owner=%s prompt=%.60s", s.id, s.name, s.owner, s.prompt)
     try:
         msg = await chat_once(
             "deepseek",
@@ -151,6 +155,7 @@ async def _execute(s: Schedule):
         )
         content = msg.get("content", "") or "（无内容）"
     except (GatewayError, Exception) as e:
+        log.error("定时任务执行失败 id=%s name=%s: %s", s.id, s.name, e)
         content = f"任务执行失败：{str(e)[:100]}"
     s.last_run = time.time()
     s.run_count += 1
