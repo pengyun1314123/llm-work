@@ -76,27 +76,75 @@ def embed(texts: list[str]) -> list[list[float]]:
     return [v for _, v in vectors]
 
 
+_ABBREV_PROTECT = [
+    ("e.g.", "ｅｇ"), ("i.e.", "ｉｅ"), ("et al.", "ｅｔａｌ"),
+    ("Fig.", "Ｆｉｇ"), ("cf.", "ｃｆ"), ("vs.", "ｖｓ"), ("No.", "Ｎｏ"),
+]
+_ABBREV_RESTORE = [(v, k) for k, v in _ABBREV_PROTECT]
+
+
+def _split_sentences(text: str) -> list[str]:
+    """句级切分：中英句尾标点 + 后随空白视为句子边界。
+
+    - 英文缩写（e.g. / i.e. / Fig. 等）先替换成占位符保护，切完还原；
+    - 数字小数点（3.5）后无空白，不会被切；
+    - 大写字母/数字/中文开头（含 "1 Data Collection" 式编号标题）触发断句。
+    """
+    for ab, ph in _ABBREV_PROTECT:
+        text = text.replace(ab, ph)
+    parts = re.split(r"(?<=[。！？!?])\s*|(?<=[.!?])[ \t]+(?=[0-9A-Z\u4e00-\u9fff(\"“])", text)
+    sents = []
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        for ph, ab in _ABBREV_RESTORE:
+            p = p.replace(ph, ab)
+        sents.append(p + " ")
+    return sents
+
+
 def chunk_text(text: str, size: int = 500, overlap: int = 80) -> list[str]:
-    """按字符窗口切分，尽量在句末断开。"""
+    """句级切分（业内标准：LangChain/LlamaIndex 风格）。
+
+    1. 空白归一化 + PDF 断词修复（行尾连字符断词 "sam- ple" → "sample"）；
+    2. 先切句子，再把句子组装成 ≤ size 的块——每块起止都在句子边界；
+    3. 块间保留 overlap 重叠：以"完整句子"为单位回退，起点不再是切断的半句；
+    4. 超长单句（> size，常见于公式/表格行）按字符窗口硬切兜底。
+    """
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
         return []
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = min(start + size, len(text))
-        if end < len(text):
-            # 在窗口内找最后一个句号/分号作为断点
-            cut = max(text.rfind("。", start, end), text.rfind("；", start, end), text.rfind(". ", start, end))
-            if cut > start + size // 2:
-                end = cut + 1
-        piece = text[start:end].strip()
-        if piece:
-            chunks.append(piece)
-        if end >= len(text):
-            break
-        start = end - overlap
-    return chunks
+    # PDF 换行断词修复："sam- ple" → "sample"（字母-空格连字在英文排版中只会来自换行断词；
+    # 正常连字符如 "4-bit" 后面没有空格，不受影响）
+    text = re.sub(r"([A-Za-z])- (?=[a-z])", r"\1", text)
+
+    sentences = _split_sentences(text)
+
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for sent in sentences:
+        # 超长单句兜底：按字符窗口硬切
+        while len(sent) > size * 1.6:
+            chunks.append(sent[:size])
+            sent = sent[size - overlap:]
+        if cur_len + len(sent) > size and cur:
+            chunks.append("".join(cur).strip())
+            # 从块尾回退收集完整句子作为下一块开头（重叠以句子为单位）
+            tail: list[str] = []
+            tail_len = 0
+            for prev in reversed(cur):
+                tail.insert(0, prev)
+                tail_len += len(prev)
+                if tail_len >= overlap:
+                    break
+            cur, cur_len = tail, tail_len
+        cur.append(sent)
+        cur_len += len(sent)
+    if cur:
+        chunks.append("".join(cur).strip())
+    return [c for c in chunks if c]
 
 
 def ingest(user_id: str, text: str, title: str = "", source: str = "manual") -> dict:
