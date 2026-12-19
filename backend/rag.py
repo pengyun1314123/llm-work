@@ -441,10 +441,11 @@ def set_bound_kbs(user_id: str, items: list[dict]) -> list[dict]:
 
 
 def search_hybrid(user_id: str, query: str, top_k: int = 4) -> list[dict]:
-    """混合检索：本地私有库 + 已绑定的智谱远端库，合并取前 top_k。
+    """混合检索：本地私有库 + 已绑定的智谱远端库。
 
-    业内做法（Dify 多知识源召回）：远端失败降级为仅本地，不阻塞主流程；
-    结果带 source 标注（local/remote），供引用溯源。
+    业内做法（Dify 多知识源召回）：本地与远端的分数体系不同（不可直接混排），
+    按来源配额合并——本地保底一半槽位，其余按分数从远端+剩余本地补齐；
+    远端失败降级为仅本地，不阻塞主流程；结果带 source 标注供引用溯源。
     """
     local = search(user_id, query, top_k=top_k)
     for h in local:
@@ -456,9 +457,11 @@ def search_hybrid(user_id: str, query: str, top_k: int = 4) -> list[dict]:
             remote = remote_retrieve(query, ids, top_k=top_k)
         except Exception:
             remote = []  # 远端降级：本地结果不受影响
-    merged = sorted(
-        local + remote, key=lambda h: -h.get("score", 0))
-    return merged[:top_k]
+    # 配额合并：本地保底一半，避免远端分数体系不同把本地全部挤出
+    half = max(1, top_k // 2) if remote else top_k
+    picked = local[:half]
+    rest = sorted(remote + local[half:], key=lambda h: -h.get("score", 0))
+    return (picked + rest)[:top_k]
 
 
 def rag_search_tool_def() -> dict:

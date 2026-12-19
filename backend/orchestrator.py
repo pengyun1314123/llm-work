@@ -401,6 +401,20 @@ async def run_agent(
             # RAG 知识库检索：本地私有库 + 已绑定智谱远端库（远端失败自动降级）
             if name == "rag_search":
                 query = arguments.get("query", "")
+                if user_id == "anonymous":
+                    # 知识库按账号隔离：匿名会话没有私有知识库。
+                    # 明确引导登录，避免模型误报"知识库里没有"（其实数据在用户账号下）。
+                    result = (
+                        "当前是匿名会话，未挂载任何私有知识库（知识库与长期记忆均按账号隔离）。"
+                        "请告诉用户：先在页面右上角点击登录后再提问，"
+                        "登录后其账号下导入的文档即可被检索。"
+                    )
+                    yield custom("rag_results", {"query": query, "count": 0, "anonymous": True})
+                    yield tool_result(call_id, _message_id(), result)
+                    results_for_next_round.append((call_id, result))
+                    tool_results_for_trace.append({"tool": name, "call_id": call_id, "result": result[:120]})
+                    tool_trace_buf.append({"tool": name, "result": result[:120]})
+                    continue
                 hits = await asyncio.to_thread(rag_search_hybrid, user_id, query, 4)
                 result = "\n\n".join(
                     f"[资料{i+1}·{h['title']}·{'远端' if h.get('source') == 'remote' else '本地'}·相关度{h['score']}]\n{h['text']}"

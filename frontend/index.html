@@ -634,6 +634,11 @@ async function send(){
   if(busy)return;
   const input=document.getElementById("input"), text=input.value.trim();
   if(!text)return;
+  // 匿名提醒：知识库与长期记忆按账号隔离，未登录时它们都不可用
+  if(!token && !send._anonHintShown){
+    send._anonHintShown=true;
+    addAssistantMsg("> ⚠️ **当前未登录**：私有知识库、长期记忆按账号隔离，匿名会话中不可用（你上传过的文档也检索不到）。请点击右上角「👤 匿名」登录后重试。");
+  }
   busy=true; document.getElementById("sendBtn").disabled=true; input.value="";
   if(!currentThread){ currentThread="thread-"+Math.random().toString(16).slice(2,10); loadThreads(); }
   addUserMsg(text); addAssistantMsg("");
