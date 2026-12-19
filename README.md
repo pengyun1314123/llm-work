@@ -79,6 +79,8 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | **插件市场**（声明式 manifest + 启停） | P2/S5 | `backend/plugins/` `backend/plugins.py` |
 | **可视化编排**（工作流 DAG + 拓扑执行） | P2/S5 | `backend/workflows.py` + 前端编排面板 |
 | **后训练数据采集底座 M1**（run 收尾全量 messages 落 raw JSONL，独立于 Redis TTL；消息级 👍/👎 反馈自动内嵌上下文；双答案对比采集组：按用户开关、两模型候选、仅主动点选落 DPO 偏好对；全部 best-effort 不影响聊天链路） | M1（自进化） | `backend/dataset.py` `backend/orchestrator.py`（capture hook）`frontend/index.html` |
+| **后训练数据治理 M2**（PII/密钥脱敏 + 去重 + LLM-as-judge 双过评审——交换顺序防位置偏置，金标/near-tie/冲突/失败分层，near-tie 与冲突永不导出；用户 `trainingOptOut` 退出采集；四格式导出：智谱 SFT/DPO、ShareGPT、TRL DPO；管理页仅 admin） | M2（自进化） | `backend/curate.py` `frontend/dataset.html` |
+| **百炼托管微调对接 M3**（训练通道 2026-11 起为阿里云百炼——原智谱 Finetune API 已下线；数据集版本快照锁定 → `/api/v1/files` 上传 → `/api/v1/fine-tunes` 创建 SFT/DPO 任务（LoRA/全参，超参透传）→ 任务状态轮询 → checkpoint 列举/发布 → `/api/v1/deployments` 部署（lora 按 Token 计费）→ `BAILIAN_FT_MODEL` 环境变量注册为可调用 provider；任务台账 jobs.jsonl 本地可追溯；**评测门禁与灰度未实现**，Key 需用户自配） | M3（自进化，对接层完成） | `backend/training.py` `backend/config.py`（bailian provider）`frontend/dataset.html` |
 | 模型连通性自测 | — | `/api/test-model` |
 
 ## 内置 Agent
@@ -123,12 +125,23 @@ cd /Users/apple/Desktop/gh_work/llm-work
 - `POST /api/feedback` — 消息级 👍/👎 反馈（body: `{runId, rating:"up"|"down", threadId?, comment?}`；自动回查内嵌该 run 完整 messages 落 `.data/feedback.jsonl`）
 - `POST /api/compare` — 双答案对比采集：两个不同模型各生成一个候选（纯文本单轮，不带工具），返回 `{runId, candidates:[{id:"A|B",provider,model,text,error}]}`
 - `POST /api/compare/choose` — 用户主动点选（body: `{runId, candidateId:"A"|"B"}`）：chosen/rejected 偏好对落 `.data/dpo_pairs.jsonl`，chosen 写入会话历史；未点选的对比不产生数据
+- `GET /api/dataset/stats` — 治理概览（raw/curated/导出文件清单；仅 admin）
+- `POST /api/dataset/curate` — 运行治理管线（body: `{judge?, judgeProvider?, judgeModel?, limit?}`：脱敏 → 去重 → judge 双过评审分层 → curated 落盘；仅 admin）
+- `GET /api/dataset/export?format=zhipu-sft|zhipu-dpo|sharegpt|trl-dpo&tier=gold|all` — 导出训练集到 `.data/exports/`（gold=人工+judge 一致；all 额外含 unjudged 银标；near-tie/冲突/judge 失败永不导出；仅 admin）
+- `GET /api/dataset/download?name=<file>&token=<jwt>` — 导出文件下载（`<a>` 标签走查询参数鉴权，同 /api/events 模式；仅 admin）
+- `GET /api/training/config` — 百炼对接配置状态（Key 是否已配 / 端点 / 支持的 training_type；仅 admin）
+- `POST /api/training/version` + `GET /api/training/versions` — 训练数据集版本快照（从 curated 金标锁定，产物 `.data/training/versions/<名>/`；仅 admin）
+- `POST /api/training/upload` — 上传版本文件到百炼（purpose=fine-tune，返回 file_id；仅 admin）
+- `POST /api/training/job` — 创建百炼调优任务（body: `{model, trainingType, fileIds, hyperParameters?, jobName?, suffix?, validationFileId?}`；**提交即产生训练费用**；仅 admin）
+- `GET /api/training/job/{job_id}` / `POST /api/training/job/{job_id}/cancel` — 任务状态轮询 / 取消；`GET .../checkpoints` + `POST .../export-checkpoint` — 快照列举与发布（仅 admin）
+- `POST /api/training/deploy` / `GET /api/training/deploy/{deployed_model}` — 部署（plan=lora 按 Token 计费）与状态查询；RUNNING 后设 `BAILIAN_FT_MODEL` 重启即可对话调用（仅 admin）
+- 用户设置 `trainingOptOut`（PUT /api/settings）— 退出训练数据采集：治理管线跳过该用户全部数据
 
 ## 测试
 
 ```bash
 cd backend
-~/.local/bin/python3.11 -m pytest tests/ -q       # 49 个测试（8 个 dataset 采集测试离线运行；含真实 API 端到端）
+~/.local/bin/python3.11 -m pytest tests/ -q       # 76 个测试（35 个采集/治理/训练测试离线运行；含真实 API 端到端）
 ```
 
 > **手动验收**：完整功能测试清单（S1–S12 共 124 项，含操作步骤、curl 命令与预期结果）见
@@ -143,6 +156,7 @@ cd backend
 - **调试系统**：打开 `frontend/debug.html`（或 Agent 后台【🔍 调试系统】），登录后查看长期记忆权重、短期记忆时间线与会话上下文结构体。
 - **Redis 管理**：打开 `frontend/redis.html`（仅 admin，admin123），可查看/编辑/删除 llmwork:* 数据、手动改 TTL，并观察 Topic（llmwork:notify:*）的生产者/消费者与最近消息；跑一个工作流后回来刷新，最近消息日志就会出现 MQ 事件。
 - **后训练采集（M1）**：每条助手回复下方有 👍/👎 反馈条（点选即记录，与该轮完整上下文关联）；📋 任务面板设置区可开启「双答案对比采集」，开启后发送消息会生成两个模型的候选回答，点选更佳者即落一条 DPO 偏好对（仅主动点选才记录）。
+- **数据治理（M2）**：打开 `frontend/dataset.html`（或 topbar【🧪 数据治理】，仅 admin），可运行治理管线（脱敏/去重/judge 双过评审）、查看金标统计、导出智谱 SFT/DPO、ShareGPT、TRL 格式训练集并下载；用户可在设置中开启 `trainingOptOut` 退出采集。
 - MCP 工具由后端以 stdio 自动拉起 `mcp_server/tools_server.py`（calculate/now/echo）。
 
 ## 目录
@@ -168,11 +182,13 @@ backend/
   plugins/ + plugins.py  插件市场（声明式 manifest）
   workflows.py           可视化编排（工作流 DAG）
   dataset.py             后训练数据采集底座（raw JSONL / 反馈内嵌上下文 / DPO 偏好对，数据 .data/）
+  curate.py              后训练数据治理（脱敏/去重/judge 双过评审分层/四格式导出，.data/curated 与 .data/exports；仅 admin）
+  training.py            百炼托管微调对接（版本快照/上传/调优任务/部署/台账，.data/training；仅 admin；Key=BAILIAN_API_KEY）
   store.py               统一存储层（Redis 优先 + 内存降级：会话/run 缓冲/任务/设置；MQ 三级 stream≥5.0/pubsub/bus）
   tasks.py               可恢复任务注册表（状态机 + 启动恢复 + 手动继续/放弃）
   a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
   tests/                 49 个测试
-frontend/   对话页（index.html）+ Agent 后台（agents.html）+ 调试系统（debug.html）+ 知识库管理（kb.html）+ Redis 管理（redis.html）+ 验证规划（README.md）
+frontend/   对话页（index.html）+ Agent 后台（agents.html）+ 调试系统（debug.html）+ 知识库管理（kb.html）+ Redis 管理（redis.html）+ 数据治理（dataset.html）+ 验证规划（README.md）
 docs/       开源调研、特性清单与选型建议
 ```
 
@@ -227,7 +243,7 @@ docs/       开源调研、特性清单与选型建议
 以下能力**当前未实现**，仅作为下一步方向（详细见 `docs/开源调研-特性清单与选型建议.md`）：
 
 - 真实联网搜索工具（现 `web_search` 为模拟返回）
-- **后训练数据与模型自进化**（M1 采集底座**已实现**：capture hook + raw JSONL + 👍/👎 反馈 + 双答案对比采集组；**未实现**：M2 治理层——PII 脱敏/去重/LLM-as-judge 复核/导出 API 与管理页，M3 智谱 Finetune API 对接与评测门禁，M4 DPO 灰度上线。方案与状态详见 [`docs/后训练数据与模型自进化方案.md`](docs/后训练数据与模型自进化方案.md)）
+- **后训练数据与模型自进化**（M1 采集底座**已实现**：capture hook + raw JSONL + 👍/👎 反馈 + 双答案对比采集组；M2 治理层**已实现**：脱敏/去重/LLM-as-judge 双过评审分层/用户 opt-out/四格式导出/管理页；M3 百炼托管微调对接层**已实现**：版本快照/上传/调优任务/部署/provider 接入——原智谱 Finetune API 已于 2026-11-16 下线，训练通道切换为阿里云百炼，实操见 [`docs/百炼微调操作指南.md`](docs/百炼微调操作指南.md)；**未实现**：M3 评测门禁（金标准评测集 + 自动评测脚本，暂用百炼控制台模型评测）、M4 DPO 灰度上线。方案与状态详见 [`docs/后训练数据与模型自进化方案.md`](docs/后训练数据与模型自进化方案.md)）
 - Langfuse / OTLP 远程 trace 导出（现落本地 JSONL）
 - 任务队列换 Celery / 独立 broker（**MQ 通知已升级为 Redis Streams 消费组**，持久化/积压可查/ack 重投；但后台执行本身仍是进程内 asyncio，多 worker 水平扩展需换真任务队列）
 - 换独立 RabbitMQ（当前 Streams 已满足"提示型通知"场景；确有跨服务强可靠消息（计费/邮件/回调）再引入，`store.notify()` 单入口 + 桥接单出口已预留切换缝隙，前端零改动）

@@ -292,6 +292,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="llm-work Agent Assistant", version="0.1.0", lifespan=lifespan)
 app.include_router(debug_router)
 app.include_router(redisadmin_router)
+from curate import router as curate_router
+from curate import set_optout as curate_set_optout, _load_optout as curate_set_optout_load
+app.include_router(curate_router)  # 后训练数据治理（M2，仅 admin）
+
+from training import router as training_router
+app.include_router(training_router)  # 训练闭环：阿里云百炼托管微调对接（M3，仅 admin）
 init_debug(_threads)  # 调试系统读取内存会话存储（短期记忆）
 app.add_middleware(
     CORSMiddleware,
@@ -1138,6 +1144,7 @@ async def cancel_task(run_id: str, user: User = Depends(current_user)):
 class SettingsRequest(BaseModel):
     resumeUnfinished: bool = False
     compareGroup: bool | None = None  # 双答案对比采集组开关（None = 不修改）
+    trainingOptOut: bool | None = None  # 退出训练数据采集（None = 不修改）
 
 
 @app.get("/api/settings")
@@ -1148,21 +1155,25 @@ async def get_settings(user: User = Depends(current_user)):
         "backend": store.backend,
         "resumeUnfinished": bool(store.get_setting(user.id, "resumeUnfinished", False)),
         "compareGroup": bool(store.get_setting(user.id, "compareGroup", False)),
+        "trainingOptOut": user.id in curate_set_optout_load(),
         "serverAutoResume": os.environ.get("AUTO_RESUME_TASKS", "0") in ("1", "true"),
     }
 
 
 @app.put("/api/settings")
 async def put_settings(req: SettingsRequest, user: User = Depends(current_user)):
-    """页面选项（存 Redis，跨重启生效）：重启自动继续任务 / 双答案对比采集组开关。"""
+    """页面选项（存 Redis，跨重启生效）：重启自动继续任务 / 对比采集组 / 退出训练数据采集。"""
     if user.id == "anonymous":
         raise HTTPException(401, "设置需要登录后使用")
     store.set_setting(user.id, "resumeUnfinished", req.resumeUnfinished)
     if req.compareGroup is not None:
         store.set_setting(user.id, "compareGroup", req.compareGroup)
+    if req.trainingOptOut is not None:
+        curate_set_optout(user.id, req.trainingOptOut)
     return {
         "ok": True, "resumeUnfinished": req.resumeUnfinished,
         "compareGroup": bool(store.get_setting(user.id, "compareGroup", False)),
+        "trainingOptOut": user.id in curate_set_optout_load(),
         "backend": store.backend,
     }
 

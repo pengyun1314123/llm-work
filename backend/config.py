@@ -39,7 +39,22 @@ ZHIPU = ModelProvider(
     default_model="glm-4-flash",
 )
 
-PROVIDERS: dict[str, ModelProvider] = {p.name: p for p in (DEEPSEEK, ZHIPU)}
+def _bailian_models() -> list[str]:
+    """微调产物模型名从环境变量读取：部署 RUNNING 后设 BAILIAN_FT_MODEL=<deployed_model> 并重启。"""
+    ft = (os.environ.get("BAILIAN_FT_MODEL") or "").strip()
+    return [ft] if ft else []
+
+
+BAILIAN = ModelProvider(
+    name="bailian",
+    base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",  # OpenAI 兼容端点
+    api_key_env="BAILIAN_API_KEY",
+    alt_key_env="DASHSCOPE_API_KEY",
+    models=_bailian_models(),
+    default_model=_bailian_models()[0] if _bailian_models() else "",
+)
+
+PROVIDERS: dict[str, ModelProvider] = {p.name: p for p in (DEEPSEEK, ZHIPU, BAILIAN)}
 
 
 # ---- 内置 Agent 注册表（可从配置扩展）----

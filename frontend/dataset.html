@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据治理 · 全能助理</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --text:#e6edf3; --muted:#8b949e;
+    --border:#30363d; --accent:#5b8cff; --accent2:#8b5cf6; --ok:#3fb950; --bad:#f85149; --warn:#d29922;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh;display:flex;flex-direction:column}
+  .topbar{height:52px;border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 20px;gap:12px;flex-shrink:0}
+  .topbar h1{font-size:14px;font-weight:500}
+  .topbar .sub{font-size:11px;color:var(--muted)}
+  .topbar .actions{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .chip{font-size:11px;padding:3px 9px;border-radius:12px;background:var(--panel2);color:var(--muted);border:1px solid var(--border)}
+  button{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 12px;font-size:12px;font-family:inherit;cursor:pointer}
+  button:hover{border-color:var(--accent)}
+  button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;color:#fff}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  select,input{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:12px;outline:none;font-family:inherit}
+  .wrap{flex:1;overflow-y:auto;padding:20px 32px}
+  .section-title{font-size:13px;color:var(--muted);margin:14px 0 10px;display:flex;align-items:center;gap:10px}
+  .gate{max-width:420px;margin:60px auto;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:26px;display:flex;flex-direction:column;gap:12px}
+  .gate h2{font-size:15px}
+  .gate p{font-size:12px;color:var(--muted);line-height:1.7}
+  .gate input{width:100%}
+  .gate .err{color:var(--bad);font-size:12px;min-height:15px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;max-width:1200px}
+  .stat{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px}
+  .stat .k{font-size:11px;color:var(--muted)}
+  .stat .v{font-size:20px;font-weight:600;margin-top:4px}
+  .stat .v small{font-size:11px;color:var(--muted);font-weight:400}
+  .panel{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px;max-width:1200px;display:flex;flex-direction:column;gap:10px}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  label.mini{font-size:12px;color:var(--muted);display:flex;gap:5px;align-items:center}
+  table{width:100%;border-collapse:collapse;font-size:12px;max-width:1200px;background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+  th{background:var(--panel2);color:var(--muted);font-weight:500;text-align:left;padding:8px 10px;font-size:11px;white-space:nowrap}
+  td{padding:7px 10px;border-top:1px solid var(--border);vertical-align:top}
+  td.mono{font-family:ui-monospace,Menlo,monospace;font-size:11px}
+  .tag{font-size:10px;padding:2px 8px;border-radius:10px;border:1px solid var(--border);color:var(--muted);background:var(--panel2);white-space:nowrap;display:inline-block}
+  .tag.on{color:var(--ok);border-color:rgba(63,185,80,.4)}
+  .tag.bad{color:var(--bad);border-color:rgba(248,81,73,.4)}
+  .toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:10px;padding:9px 16px;font-size:12.5px;display:none;z-index:99}
+  .empty{color:var(--muted);font-size:12.5px;padding:26px;text-align:center;line-height:1.8}
+  a{color:var(--accent);text-decoration:none}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <h1>🧪 数据治理与训练（后训练 M2+M3）</h1>
+  <span class="sub">脱敏 → 去重 → judge 双过评审 → 金标分层 → 导出 → 百炼托管微调（仅 admin）</span>
+  <div class="actions">
+    <span class="chip" id="userChip">👤 未登录</span>
+    <button onclick="location.href='index.html'">← 返回对话</button>
+  </div>
+</div>
+
+<div class="gate" id="gate">
+  <h2>管理员登录</h2>
+  <p>数据治理可查看与导出全量对话数据，仅 admin 账号可用。</p>
+  <input id="username" placeholder="用户名" value="admin">
+  <input id="password" type="password" placeholder="密码">
+  <div class="err" id="loginErr"></div>
+  <button class="primary" onclick="login()">登 录</button>
+</div>
+
+<div class="wrap" id="main" style="display:none">
+  <div class="section-title">采集量概览</div>
+  <div class="stats" id="stats"></div>
+
+  <div class="section-title" style="margin-top:22px">运行治理管线</div>
+  <div class="panel">
+    <div class="row">
+      <label class="mini"><input type="checkbox" id="judgeChk" checked> LLM-as-judge 双过评审（交换顺序防位置偏置；关闭则全部标记 unjudged 银标）</label>
+    </div>
+    <div class="row">
+      <label class="mini">judge 模型
+        <select id="judgeProvider">
+          <option value="deepseek">deepseek-chat</option>
+          <option value="zhipu">glm-4-flash</option>
+        </select>
+      </label>
+      <label class="mini">最多评审 <input id="judgeLimit" type="number" min="0" style="width:70px" placeholder="不限"> 对</label>
+      <button class="primary" id="curateBtn" onclick="runCurate()">▶ 运行治理（脱敏+去重+judge）</button>
+      <span class="sub" id="curateStatus" style="font-size:11px;color:var(--muted)"></span>
+    </div>
+    <div class="row" id="curateResult" style="font-size:12px;color:var(--muted)"></div>
+  </div>
+
+  <div class="section-title" style="margin-top:22px">导出训练集（append-only JSONL，OpenAI 兼容格式，可直接上传阿里云百炼）</div>
+  <div class="panel">
+    <div class="row">
+      <select id="exportFormat">
+        <option value="zhipu-dpo">智谱 DPO（messages+chosen/rejected）</option>
+        <option value="zhipu-sft">智谱 SFT（messages）</option>
+        <option value="trl-dpo">TRL DPO（prompt/chosen/rejected）</option>
+        <option value="sharegpt">ShareGPT（conversations）</option>
+      </select>
+      <label class="mini">tier
+        <select id="exportTier">
+          <option value="gold">gold（人工+judge 一致）</option>
+          <option value="all">all（含 unjudged 银标）</option>
+        </select>
+      </label>
+      <button class="primary" onclick="doExport()">导出</button>
+    </div>
+    <div id="exportsBox"></div>
+  </div>
+
+  <div class="section-title" style="margin-top:22px">百炼托管微调（M3：版本快照 → 上传 → 训练 → 部署）</div>
+  <div class="panel">
+    <div class="row" id="trainConfig" style="font-size:12px;color:var(--muted)"></div>
+    <div class="row" style="border-top:1px solid var(--border);padding-top:10px">
+      <b style="font-size:12px">① 打版本快照</b>
+      <input id="verName" placeholder="版本名（如 v1）" style="width:110px">
+      <label class="mini">tier
+        <select id="verTier"><option value="gold">gold</option><option value="all">all（含银标）</option></select>
+      </label>
+      <button class="primary" onclick="createVersion()">打快照</button>
+    </div>
+    <div class="row" id="versionsBox" style="font-size:12px"></div>
+    <div class="row" style="border-top:1px solid var(--border);padding-top:10px">
+      <b style="font-size:12px">② 上传 + 提交训练</b>
+      <label class="mini">版本 <select id="jobVersion"></select></label>
+      <label class="mini">数据
+        <select id="jobKind"><option value="sft">SFT（sft.jsonl）</option><option value="dpo">DPO（dpo.jsonl）</option></select>
+      </label>
+      <label class="mini">基座模型 <input id="jobModel" value="qwen3-4b-instruct-2507" style="width:190px"></label>
+      <label class="mini">类型
+        <select id="jobType"><option value="efficient_sft">LoRA SFT</option><option value="sft">全参 SFT</option><option value="dpo_lora">LoRA DPO</option><option value="dpo_full">全参 DPO</option></select>
+      </label>
+    </div>
+    <div class="row">
+      <label class="mini">epochs <input id="hpEpochs" type="number" value="3" min="1" style="width:55px"></label>
+      <label class="mini">batch <input id="hpBatch" type="number" value="8" min="1" style="width:55px"></label>
+      <label class="mini">max_length <input id="hpMaxLen" type="number" value="8192" style="width:80px"></label>
+      <label class="mini">lora_rank <input id="hpRank" type="number" value="64" style="width:60px"></label>
+      <label class="mini">后缀<input id="jobSuffix" maxlength="8" placeholder="≤8字符" style="width:80px"></label>
+      <button class="primary" id="jobBtn" onclick="submitJob()">上传并提交训练</button>
+      <span style="font-size:11px;color:var(--muted)">提交即产生训练费用（按 Token），请确认金额后操作</span>
+    </div>
+    <div class="row" id="jobResult" style="font-size:12px"></div>
+    <div class="row" style="border-top:1px solid var(--border);padding-top:10px">
+      <b style="font-size:12px">③ 查询 / 部署</b>
+      <input id="queryJobId" placeholder="job_id（ft-…）" style="width:170px">
+      <button onclick="queryJob()">查状态</button>
+      <button onclick="cancelJob()">取消任务</button>
+      <input id="deployModel" placeholder="已发布模型名（finetuned_output）" style="width:220px">
+      <button class="primary" onclick="deployModel()">部署（LoRA 按 Token）</button>
+    </div>
+    <div class="row" id="deployResult" style="font-size:12px"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script>
+const API = "http://127.0.0.1:8000";
+let token = localStorage.getItem("llmwork_token") || "";
+const authHeaders = () => token ? {"Authorization": "Bearer " + token} : {};
+function toast(msg){ const t=document.getElementById("toast"); t.textContent=msg; t.style.display="block"; setTimeout(()=>t.style.display="none", 2600); }
+
+async function login(){
+  const username=document.getElementById("username").value.trim(), password=document.getElementById("password").value;
+  const r = await fetch(API+"/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username,password})});
+  const j = await r.json();
+  if(!r.ok || !j.token){ document.getElementById("loginErr").textContent = j.detail || "登录失败"; return; }
+  token = j.token; localStorage.setItem("llmwork_token", token);
+  enter();
+}
+
+async function loadStats(){
+  const j = await (await fetch(API+"/api/dataset/stats",{headers:authHeaders()})).json();
+  if(j.detail){ toast(j.detail); return; }
+  const s=[], raw=j.raw||{}, cur=j.curated||{};
+  const add=(k,v,sub)=>s.push(`<div class="stat"><div class="k">${k}</div><div class="v">${v} ${sub?`<small>${sub}</small>`:""}</div></div>`);
+  add("采集 run", raw.runs||0, `OK ${raw.runs_ok||0}`);
+  add("👍/👎 反馈", raw.feedback||0, `👍${raw.feedback_up||0} / 👎${raw.feedback_down||0}（内嵌 ${raw.feedback_enriched||0}）`);
+  add("对比采集", raw.compares||0, `待点选 ${raw.compares_pending||0}`);
+  add("偏好对(原始)", raw.dpo_pairs||0);
+  add("SFT 候选(治理后)", cur.sft_candidates||0);
+  add("DPO 对(治理后)", cur.dpo_pairs||0, `金标 ${cur.dpo_gold||0}`);
+  add("退出采集用户", (cur.opted_out_users||[]).length, (cur.opted_out_users||[]).join(",")||"无");
+  document.getElementById("stats").innerHTML = s.join("");
+  const ex = j.exports||[];
+  document.getElementById("exportsBox").innerHTML = ex.length
+    ? `<table><thead><tr><th>导出文件</th><th></th></tr></thead><tbody>${ex.map(f=>`<tr><td class="mono">${f}</td><td><a href="${API}/api/dataset/download?name=${encodeURIComponent(f)}&token=${token}" download>下载</a></td></tr>`).join("")}</tbody></table>`
+    : `<div class="empty">暂无导出文件——先运行治理，再点导出。</div>`;
+}
+
+async function runCurate(){
+  const btn=document.getElementById("curateBtn");
+  btn.disabled=true; document.getElementById("curateStatus").textContent="运行中…（judge 逐对评审，可能较慢）";
+  const lim=document.getElementById("judgeLimit").value;
+  const body={judge:document.getElementById("judgeChk").checked, judgeProvider:document.getElementById("judgeProvider").value};
+  if(lim) body.limit=parseInt(lim,10);
+  try{
+    const j = await (await fetch(API+"/api/dataset/curate",{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},body:JSON.stringify(body)})).json();
+    if(j.detail){ toast(j.detail); return; }
+    const js=j.judge||{};
+    document.getElementById("curateResult").innerHTML =
+      `SFT 候选 <b>${j.sft_candidates}</b> ｜ DPO 对 <b>${j.pairs_total}</b> ｜ 脱敏命中 <b>${j.scrub_hits}</b> ｜ judge：` +
+      `<span class="tag on">金标 ${js.gold||0}</span> <span class="tag bad">near-tie ${js.near_tie||0}</span> ` +
+      `<span class="tag bad">冲突 ${js.conflict||0}</span> <span class="tag bad">judge失败 ${js.judge_error||0}</span> ` +
+      `跳过 ${js.skipped||0} ｜ 退出采集用户：${(j.opted_out_users||[]).join(",")||"无"}`;
+    toast("治理完成");
+    loadStats();
+  }catch(e){ toast("治理失败："+e.message); }
+  finally{ btn.disabled=false; document.getElementById("curateStatus").textContent=""; }
+}
+
+async function doExport(){
+  const fmt=document.getElementById("exportFormat").value, tier=document.getElementById("exportTier").value;
+  try{
+    const j = await (await fetch(`${API}/api/dataset/export?format=${fmt}&tier=${tier}`,{headers:authHeaders()})).json();
+    if(j.detail){ toast(j.detail); return; }
+    toast(`已导出 ${j.rows} 条 → ${j.file}`);
+    loadStats();
+  }catch(e){ toast("导出失败："+e.message); }
+}
+
+// ================= 百炼托管微调（M3） =================
+
+async function postJSON(path, body){
+  const r = await fetch(API+path,{method:"POST",headers:{...authHeaders(),"Content-Type":"application/json"},body:JSON.stringify(body||{})});
+  const j = await r.json().catch(()=>({detail:"响应解析失败"}));
+  if(!r.ok || j.detail){ throw new Error(typeof j.detail==="string"?j.detail:JSON.stringify(j.detail).slice(0,200)); }
+  return j;
+}
+
+async function loadTrainingConfig(){
+  try{
+    const j = await (await fetch(API+"/api/training/config",{headers:authHeaders()})).json();
+    if(j.detail) return;
+    document.getElementById("trainConfig").innerHTML = j.key_configured
+      ? `<span class="tag on">百炼 Key 已配置</span> <span class="tag">${j.region}</span> <span class="tag mono">${j.base_url}</span>`
+      : `<span class="tag bad">未配置百炼 Key</span> <span style="color:var(--muted)">${j.hint||""}</span>`;
+    const vs = await (await fetch(API+"/api/training/versions",{headers:authHeaders()})).json();
+    renderVersions(vs.versions||[]);
+  }catch(e){ document.getElementById("trainConfig").textContent = "训练配置加载失败："+e.message; }
+}
+
+function renderVersions(versions){
+  const sel = document.getElementById("jobVersion");
+  sel.innerHTML = versions.map(v=>`<option value="${v.name}">${v.name}（SFT ${v.sft_rows}/DPO ${v.dpo_rows}）</option>`).join("") || "<option value=''>无版本</option>";
+  document.getElementById("versionsBox").innerHTML = versions.length
+    ? `<span style="color:var(--muted)">已有版本：</span>` + versions.map(v=>`<span class="tag">${v.name} · ${v.tier} · ${v.created_at}</span>`).join(" ")
+    : `<span class="empty" style="padding:6px">暂无版本——治理出金标数据后先打快照。</span>`;
+}
+
+async function createVersion(){
+  const name=document.getElementById("verName").value.trim();
+  if(!name){ toast("请输入版本名"); return; }
+  try{
+    const j = await postJSON("/api/training/version",{name,tier:document.getElementById("verTier").value});
+    toast(`版本 ${j.name} 已快照：SFT ${j.sft_rows} / DPO ${j.dpo_rows}`);
+    loadTrainingConfig();
+  }catch(e){ toast("快照失败："+e.message); }
+}
+
+async function submitJob(){
+  const version=document.getElementById("jobVersion").value;
+  if(!version){ toast("请先打版本快照"); return; }
+  const btn=document.getElementById("jobBtn");
+  btn.disabled=true; document.getElementById("jobResult").textContent="上传数据中…";
+  const hp={n_epochs:parseInt(document.getElementById("hpEpochs").value,10)||3,
+            batch_size:parseInt(document.getElementById("hpBatch").value,10)||8,
+            max_length:parseInt(document.getElementById("hpMaxLen").value,10)||8192};
+  const rank=document.getElementById("hpRank").value;
+  if(rank) hp.lora_rank=parseInt(rank,10);
+  const suffix=document.getElementById("jobSuffix").value.trim();
+  try{
+    const kind=document.getElementById("jobKind").value;
+    const up = await postJSON("/api/training/upload",{version,kind});
+    document.getElementById("jobResult").innerHTML = `已上传 <span class="tag mono">${up.file_id}</span>（${up.rows} 条），提交训练中…`;
+    const j = await postJSON("/api/training/job",{
+      model:document.getElementById("jobModel").value.trim(),
+      trainingType:document.getElementById("jobType").value,
+      fileIds:[up.file_id], hyperParameters:hp,
+      jobName:`llmwork-${version}-${kind}`,
+      suffix: suffix || undefined,
+    });
+    document.getElementById("queryJobId").value = j.job_id||"";
+    document.getElementById("jobResult").innerHTML =
+      `任务已提交：<span class="tag mono">${j.job_id}</span> <span class="tag">${j.status}</span> ` +
+      `（训练约几十分钟~数小时；可复制 job_id 后随时查状态）`;
+    toast("训练任务已提交");
+  }catch(e){ document.getElementById("jobResult").innerHTML = `<span style="color:var(--bad)">失败：${e.message}</span>`; }
+  finally{ btn.disabled=false; }
+}
+
+async function queryJob(){
+  const id=document.getElementById("queryJobId").value.trim();
+  if(!id){ toast("请输入 job_id"); return; }
+  try{
+    const j = await (await fetch(`${API}/api/training/job/${encodeURIComponent(id)}`,{headers:authHeaders()})).json();
+    if(j.detail){ toast(j.detail); return; }
+    document.getElementById("deployModel").value = j.finetuned_output||"";
+    document.getElementById("deployResult").innerHTML =
+      `<span class="tag">${j.status}</span> 产物：<span class="tag mono">${j.finetuned_output||"（训练未完成）"}</span>` +
+      (j.usage?` Token 消耗 ${j.usage}`:"") + (j.end_time?` 结束 ${j.end_time}`:"");
+    toast(`任务 ${id}：${j.status}`);
+  }catch(e){ toast("查询失败："+e.message); }
+}
+
+async function cancelJob(){
+  const id=document.getElementById("queryJobId").value.trim();
+  if(!id){ toast("请输入 job_id"); return; }
+  if(!confirm(`确认取消训练任务 ${id}？`)) return;
+  try{
+    await postJSON(`/api/training/job/${encodeURIComponent(id)}/cancel`);
+    toast("已请求取消");
+    queryJob();
+  }catch(e){ toast("取消失败："+e.message); }
+}
+
+async function deployModel(){
+  const m=document.getElementById("deployModel").value.trim();
+  if(!m){ toast("请先查状态并获取已发布模型名"); return; }
+  try{
+    const j = await postJSON("/api/training/deploy",{modelName:m,plan:"lora",capacity:1,name:"llmwork-svc"});
+    document.getElementById("deployResult").innerHTML =
+      `部署已创建：<span class="tag mono">${j.deployed_model||"(响应未含 deployed_model，请去百炼控制台专属部署页确认)"}</span> ` +
+      `<span class="tag">lora/按Token</span> —— 状态 RUNNING 后即可作为 model 参数调用`;
+    toast("部署请求已提交（10-30 分钟）");
+  }catch(e){ toast("部署失败："+e.message); }
+}
+
+function enter(){
+  document.getElementById("gate").style.display="none";
+  document.getElementById("main").style.display="block";
+  document.getElementById("userChip").textContent="👤 admin";
+  loadStats();
+  loadTrainingConfig();
+}
+
+(async function init(){
+  if(token){
+    const r = await fetch(API+"/api/dataset/stats",{headers:authHeaders()});
+    if(r.ok){ enter(); return; }
+  }
+})();
+</script>
+</body>
+</html>
