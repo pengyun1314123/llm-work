@@ -57,10 +57,11 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | 意图路由（轻量模型分类到 Agent + 置信度/理由可视化 + 关键词降级；仅按当前消息分类，不混入历史话题以免上文污染） | P0 | `backend/intent.py` |
 | 对话框 UI（流式/工具卡/确认卡/会话切换；展示 `rag_gate` 门控未检索原因） | P0 | `frontend/index.html` |
 | **会话标题自动生成**（session id 创建时唯一确定且不变；独立 `title` 字段用轻量模型总结对话主题，只生成一次、生成后锁定；触发条件：当前会话聊满 5 轮或切换新对话时对旧会话补生成；模型失败降级为首条用户消息前缀；经 `thread_titled` 推送实时刷新列表） | S3 | `backend/title.py` `backend/app.py` `backend/store.py` `frontend/index.html` |
+| **分层记忆 / 经历记忆**（L0 原始对话随会话 TTL 7 天热窗口（原文另有 .data/raw JSONL 永久归档）→ L1 会话摘要 episode **SQLite episodic.db 事实源无 TTL 永久保留**（Redis 仅热缓存镜像，启动时自动回填旧版仅 Redis 的数据）→ L2 主题聚合块 → L3 事实画像 mem0；与事实画像严格分离、回答「聊过什么」不污染画像；只生成一次，满 5 轮或切换对话触发，模型失败降级为用户消息要点；注入复用现有智谱 embedding-3 + Qdrant 独立 collection 与关键词（FTS5 trigram 中文子串 + bigram Jaccard）双通道 RRF 融合 + 半衰期时效衰减 + 条数/字符预算，附「与当前对话冲突以当前对话为准」声明；episode 独立删除/单条管理、L1→L2 手动主题聚合；调试页分层视图可视化） | S3 | `backend/episodic.py` `backend/summary.py` `backend/app.py` `backend/store.py` `backend/orchestrator.py` `backend/debug.py` `frontend/index.html` `frontend/debug.html` |
 | **MCP 真实外部工具**（stdio 协议） | P1/S2 | `backend/mcp_client.py` `backend/mcp_server/tools_server.py` |
 | **长期记忆**（mem0 + 本地 Qdrant，应用侧硬隔离） | P1/S2 | `backend/memory.py` |
 | **可恢复任务**（任务注册表：running/done/failed/interrupted；跨重启遗留任务启动恢复，`AUTO_RESUME_TASKS=1` 全局自动继续或按用户设置，页面可手动继续/放弃） | S3+ | `backend/tasks.py` `backend/store.py` |
-| **统一存储层 Redis 优先 + 内存降级**（会话/run 缓冲/任务/用户设置；Redis 不可用自动降级内存，health 上报后端状态） | S3+ | `backend/store.py` |
+| **统一存储层 Redis（热）+ SQLite（episode 事实源）+ 内存降级**（会话/run 缓冲/任务/用户设置走 Redis 热缓存；分层记忆 episode 以 SQLite `.data/episodic.db` 为事实源——无 TTL 永久保留 + FTS5 trigram 中文检索，Redis 仅热镜像，Redis 不可用自动降级内存；health 上报后端状态） | S3+ | `backend/store.py` |
 | **后台异步任务 + MQ 通知**（工作流改为异步：立即返回 taskId，完成/失败经 MQ → /api/events 推送前端 toast。MQ 三级：**Redis ≥5.0 → Streams 消费组**（XADD 持久化 24h/maxlen 2000、桥接 XREADGROUP+XACK at-least-once、崩溃遗留 pending 重启领回重投）；**<5.0 → 自动降级 Pub/Sub**（即发即失）；**无 Redis → 进程内 PushBus**。上层统一 `store.notify()` 单入口，前端零感知可切换） | S3+ | `backend/store.py` `backend/app.py`（_run_workflow_bg） |
 | **记忆写入治理**（四层管线：启发式规则闸门 → 事实性/置信度准入与冲突裁决 → mem0 LLM 语义抽取只存事实摘要（ADD/UPDATE/DELETE/NOOP）→ 后台异步写入不阻塞首字；注入截断 120 字并按置信度筛选；单用户 200 条封顶按权重淘汰） | P1 | `backend/memory.py`（is_worth_memorizing/judge_candidate/add_conversation/prune_over_cap） |
 | **记忆准入与冲突治理**（规则闸门排除假设/玩笑/角色扮演/测试话术 → 一次 LLM 事实性/置信度准入（<0.6 拒写，fail-closed）+ 冲突裁决；矛盾且非明确纠正 → 登记待澄清并在下一轮 system prompt 让助理反问，不自动覆盖；明确纠正的旧事实标 `superseded` 留审计；注入按 相关度×置信度×权重×时效 筛选，仅入选条目强化，附"冲突以当前对话为准"声明） | P1 | `backend/memory.py`（is_fact_like/judge_candidate/search_facts/mark_superseded/pending_clarification）`backend/app.py` `backend/orchestrator.py` |
@@ -107,7 +108,8 @@ cd /Users/apple/Desktop/gh_work/llm-work
 - `POST /api/chat` — SSE 事件流（body: `{message, threadId?, provider?, model?, runId?, autoModel?, image?}`；
   Header `Last-Event-ID` 断点续传；Bearer token 决定用户；响应头 `X-Run-Id`）
 - `POST /api/confirm` — 提交人工确认（body: `{runId, toolCallId, approved}`）
-- `GET/DELETE /api/threads[/:id]` / `POST /api/threads/{id}/title` — 会话管理（按用户隔离；`GET` 列表/详情返回 `title`，`POST .../title` 触发一次标题生成，幂等只改一次）
+- `GET/DELETE /api/threads[/:id]` / `POST /api/threads/{id}/title` / `POST /api/threads/{id}/summary` — 会话管理（按用户隔离；`GET` 列表/详情返回 `title` 与 `summary`；`POST .../title` 触发一次标题+摘要生成，`POST .../summary` 单独触发摘要；均幂等只改一次）
+- `GET /api/episodes` / `DELETE /api/episodes/{id}` / `POST /api/episodes/consolidate` — 分层记忆管理（按用户隔离；查看 L1/L2 episode 与检索策略统计、单条删除、触发 L1→L2 主题聚合）；调试页另有 `GET /api/debug/episodes`
 - `GET /api/memory` / `POST /api/memory/add` / `POST /api/memory/search` — 长期记忆
 - `GET /api/traces` / `GET /api/traces/{id}` — 可观测 trace 查询
 - `GET /api/cost` — 成本看板（估算）
@@ -187,7 +189,7 @@ backend/
   dataset.py             后训练数据采集底座（raw JSONL / 反馈内嵌上下文 / DPO 偏好对，数据 .data/）
   curate.py              后训练数据治理（脱敏/去重/judge 双过评审分层/四格式导出，.data/curated 与 .data/exports；仅 admin）
   training.py            百炼托管微调对接（版本快照/上传/调优任务/部署/台账，.data/training；仅 admin；Key=BAILIAN_API_KEY）
-  store.py               统一存储层（Redis 优先 + 内存降级：会话/run 缓冲/任务/设置；MQ 三级 stream≥5.0/pubsub/bus）
+  store.py               统一存储层（Redis 热缓存 + SQLite episode 事实源（FTS5）+ 内存降级：会话/run 缓冲/任务/设置；MQ 三级 stream≥5.0/pubsub/bus）
   tasks.py               可恢复任务注册表（状态机 + 启动恢复 + 手动继续/放弃）
   a2a.py / a2ui.py       多 Agent 协作 / 生成式 UI
   tests/                 49 个测试
@@ -254,3 +256,4 @@ docs/       开源调研、特性清单与选型建议
 - Qdrant 换 Server 独立部署模式（现为 local 嵌入式，单进程文件锁，不可双实例同时跑）
 - 接入真实 RAGFlow 知识库、语音 TTS 换云端高质量音色
 - 当前 trace / 成本 / 调度均为轻量自研实现，生产可无痛换成成熟服务
+- **分层记忆的进一步演进**（L0/L1/L2/L3 与混合召回已实现，复用现有栈、未引入外部服务）：**未实现**的部分包括 L2 定时后台自动巩固（现为手动调用 `POST /api/episodes/consolidate`）、L2 主题名的 LLM 生成（现取首条标题/规则归并）、双时态有效期 `valid_from/valid_to`（现仅时效衰减）、以及图/关系检索（Zep/Graphiti 式）；L0 会话热窗口仍为 Redis TTL 7 天（原文 JSONL 已永久归档，热窗口历史如需长期保留可后续评估落 SQLite/对象存储）；引入 TencentDB Agent Memory 等独立记忆中枢仅在项目升级为「多 Agent 团队记忆共享」时才评估

@@ -63,6 +63,7 @@ def _user_threads(user_id: str) -> list[dict]:
             "createdAt": t.created_at,
             "messageCount": len(t.messages),
             "title": getattr(t, "title", ""),
+            "summary": getattr(t, "summary", ""),
         }
         for key, t in sorted(pairs, key=lambda x: -x[1].created_at)
     ]
@@ -140,9 +141,11 @@ async def profile(user: User = Depends(_dbg_user)):
     cost = cost_summary(limit=2000, user_id=uid)
     enabled_plugins = [p["id"] for p in plugins.catalog(uid) if p.get("enabled")]
 
+    import episodic
     return {
         "user": {"userId": uid, "name": user.name, "authenticated": True},
         "threads": {"count": len(_user_threads(uid)), "items": _user_threads(uid)},
+        "episodicMemory": episodic.stats(uid),
         "longTermMemory": {
             "count": len(facts_detail),
             "activeCount": sum(1 for f in facts_detail if not f["superseded"]),
@@ -208,6 +211,17 @@ async def delete_long_term_memory(item_id: str, user: User = Depends(_dbg_user))
 async def debug_threads(user: User = Depends(_dbg_user)):
     """当前用户的会话列表（短期记忆所在容器）。"""
     return {"userId": user.id, "threads": _user_threads(user.id)}
+
+
+@router.get("/episodes")
+async def debug_episodes(user: User = Depends(_dbg_user)):
+    """分层记忆（L0/L1/L2/L3）：统计 + episode 列表 + 检索策略。"""
+    import episodic
+    return {
+        "userId": user.id,
+        "stats": episodic.stats(user.id),
+        "items": episodic.list_episodes(user.id),
+    }
 
 
 @router.get("/threads/{thread_id}")

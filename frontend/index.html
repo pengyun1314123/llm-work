@@ -307,7 +307,7 @@ function subscribeEvents(){
     try{
       const d=JSON.parse(ev.data);
       const t=(d.type||"").toLowerCase();
-      if(t==="thread_titled"){ loadThreads(); }
+      if(t==="thread_titled"||t==="thread_summarized"){ loadThreads(); }
       else if(t.startsWith("task_")||t==="schedule_push"){
         toast((d.message||d.type||"通知"), t.includes("failed")?"#c0392b":(t.includes("resumed")?"#e67e22":"#27ae60"));
         if(document.getElementById("taskModal").classList.contains("show")) loadTasks();
@@ -620,7 +620,7 @@ function loadThreads(){
     const box=document.getElementById("threads"); box.innerHTML="";
     j.threads.forEach(t=>{
       const d=el("div","thread"+(t.id===currentThread?" active":""));
-      d.title=t.title?t.title+"（"+t.id+"）":t.id;
+      d.title=(t.title?t.title+"（"+t.id+"）":t.id)+(t.summary?"\n摘要："+t.summary:"");
       d.appendChild(el("span",null,"💬 "+(t.title||"对话 "+t.id.slice(-6))));
       const del=el("span","del","✕");
       del.onclick=(ev)=>{ev.stopPropagation();fetch(API+"/api/threads/"+t.id,{method:"DELETE",headers:authHeaders()}).then(()=>{if(t.id===currentThread)newThread();loadThreads();});};
@@ -687,6 +687,9 @@ function handleEvent(e){
     showConfirm(e.value);
   }
   else if(t==="CUSTOM" && e.name==="confirmation_result"){ removeConfirm(e.value.toolCallId); }
+  else if(t==="CUSTOM" && e.name==="episodic_loaded"){
+    if(currentAssistantEl){ const r=currentAssistantEl.reason; r.style.display="block"; r.textContent+=` ｜ 参考 ${e.value.count} 段过往对话摘要`; }
+  }
   else if(t==="CUSTOM" && e.name==="rag_gate"){
     if(currentAssistantEl && e.value && e.value.enabled===false && e.value.reason!=="未启用 RAG"){
       const r=currentAssistantEl.reason; r.style.display="block"; r.textContent+=` ｜ 知识库未检索（${e.value.reason}）`;

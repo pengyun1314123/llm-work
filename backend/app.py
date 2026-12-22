@@ -67,6 +67,7 @@ class Thread:
     messages: list[dict] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     title: str = ""  # 独立显示标题（由模型总结，只生成一次；id 保持不变）
+    summary: str = ""  # 会话摘要 / 经历记忆（只生成一次；与事实画像记忆分离）
 
 
 class ThreadRegistry:
@@ -81,7 +82,8 @@ class ThreadRegistry:
 
     def _from_stored(self, key: str, data: dict) -> Thread:
         t = Thread(id=key, messages=data.get("messages", []),
-                   created_at=data.get("created_at", time.time()), title=data.get("title", ""))
+                   created_at=data.get("created_at", time.time()),
+                   title=data.get("title", ""), summary=data.get("summary", ""))
         self._cache[key] = t
         return t
 
@@ -128,7 +130,7 @@ class ThreadRegistry:
         if not t:
             return
         uid, _, tid = key.partition("::")
-        self.store.save_thread(uid, tid, t.messages, t.created_at, t.title)
+        self.store.save_thread(uid, tid, t.messages, t.created_at, t.title, t.summary)
 
 
 _threads = ThreadRegistry(store)
@@ -258,6 +260,23 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(decay_and_forget)
     except Exception as e:
         log.warning("记忆初始化/衰减失败（不影响服务启动）：%s", e)
+    # 分层记忆回填：把旧版已生成但仅存在会话里的 summary 一次性补成 L1 episode
+    try:
+        from episodic import add_episode, list_episodes
+        import auth
+        backfilled = 0
+        for uid in auth._USERS:
+            existing = {e.get("threadId") for e in list_episodes(uid)}
+            for key, t in list(_threads.for_user(uid)):
+                _, _, tid = key.partition("::")
+                if t.summary and tid not in existing:
+                    add_episode(uid, thread_id=tid, title=getattr(t, "title", ""),
+                                summary=t.summary, created_at=t.created_at)
+                    backfilled += 1
+        if backfilled:
+            log.info("分层记忆回填：%d 条旧会话摘要补入 L1", backfilled)
+    except Exception as e:
+        log.warning("分层记忆回填失败（不影响服务启动）：%s", e)
     # RAG：知识库为空的账号播种演示文档（让 RAG 触发链路开箱可测，不覆盖已有文档）
     try:
         from rag import seed_demo_docs
@@ -624,13 +643,49 @@ async def ensure_thread_title(uid: str, tid: str) -> str:
         _title_inflight.discard(key)
 
 
+_summary_inflight: set[str] = set()  # 防止 5 轮自动触发与切换触发并发重复生成
+
+
+async def ensure_thread_summary(uid: str, tid: str) -> str:
+    """为会话生成一次摘要（幂等：已有摘要或正在生成时直接返回，只改一次）。"""
+    from summary import generate_summary
+    key = scoped_thread_id(uid, tid)
+    t = _threads.get(key)
+    if not t:
+        return ""
+    if t.summary:
+        return t.summary
+    if key in _summary_inflight:
+        return ""
+    _summary_inflight.add(key)
+    try:
+        summary = await generate_summary(t.messages)
+        if summary:
+            t.summary = summary
+            _threads.persist(key)
+            # 分层记忆：同步写一条 L1 episode（独立 180 天存储，不随会话 7 天 TTL 消失）
+            from episodic import add_episode
+            add_episode(uid, thread_id=tid, title=t.title, summary=summary,
+                        created_at=t.created_at)
+            store.notify(uid, {"type": "thread_summarized", "threadId": tid, "summary": summary})
+        return summary
+    finally:
+        _summary_inflight.discard(key)
+
+
+def _episodic_summaries(uid: str, message: str, exclude_tid: str = "") -> list[dict]:
+    """分层记忆混合召回：向量 + 关键词 RRF + 时效衰减，替代原 bigram 筛选。"""
+    from episodic import retrieve
+    return retrieve(uid, message, exclude_thread=exclude_tid)
+
+
 @app.get("/api/threads")
 async def list_threads(user: User = Depends(current_user)):
     prefix = f"{user.id}::"
     return {
         "threads": [
             {"id": t.id.removeprefix(prefix), "createdAt": t.created_at,
-             "messageCount": len(t.messages), "title": t.title}
+             "messageCount": len(t.messages), "title": t.title, "summary": t.summary}
             for key, t in sorted(_threads.for_user(user.id), key=lambda x: -x[1].created_at)
             if key.startswith(prefix)
         ]
@@ -643,22 +698,63 @@ async def get_thread(thread_id: str, user: User = Depends(current_user)):
     t = _threads.get(key)
     if not t:
         raise HTTPException(404, "thread not found")
-    return {"id": thread_id, "title": t.title, "messages": t.messages}
+    return {"id": thread_id, "title": t.title, "summary": t.summary, "messages": t.messages}
 
 
 @app.post("/api/threads/{thread_id}/title")
 async def make_thread_title(thread_id: str, user: User = Depends(current_user)):
-    """切换新对话时触发：为旧会话生成一次标题（只改一次，幂等）。"""
+    """切换新对话时触发：为旧会话生成一次标题与摘要（只改一次，幂等）。"""
     key = scoped_thread_id(user.id, thread_id)
     if not _threads.get(key):
         raise HTTPException(404, "thread not found")
     title = await ensure_thread_title(user.id, thread_id)
+    await ensure_thread_summary(user.id, thread_id)
     return {"id": thread_id, "title": title}
+
+
+@app.post("/api/threads/{thread_id}/summary")
+async def make_thread_summary(thread_id: str, user: User = Depends(current_user)):
+    """手动/切换时触发：为会话生成一次摘要（只改一次，幂等）。"""
+    key = scoped_thread_id(user.id, thread_id)
+    if not _threads.get(key):
+        raise HTTPException(404, "thread not found")
+    summary = await ensure_thread_summary(user.id, thread_id)
+    return {"id": thread_id, "summary": summary}
 
 
 @app.delete("/api/threads/{thread_id}")
 async def delete_thread(thread_id: str, user: User = Depends(current_user)):
     _threads.pop(scoped_thread_id(user.id, thread_id), None)
+    return {"ok": True}
+
+
+# ---- 分层记忆（L0/L1/L2/L3）管理接口 ----
+
+@app.get("/api/episodes")
+async def list_episodes(user: User = Depends(current_user)):
+    """当前用户的分层记忆：L1 会话摘要 + L2 主题聚合 + 检索策略统计。"""
+    import episodic
+    return {
+        "userId": user.id,
+        "stats": episodic.stats(user.id),
+        "items": episodic.list_episodes(user.id),
+    }
+
+
+@app.post("/api/episodes/consolidate")
+async def consolidate_episodes(user: User = Depends(current_user)):
+    """触发 L1→L2 主题聚合（幂等，零额外模型调用）。"""
+    import episodic
+    return {"userId": user.id, "result": episodic.consolidate(user.id)}
+
+
+@app.delete("/api/episodes/{episode_id}")
+async def delete_episode(episode_id: str, user: User = Depends(current_user)):
+    """删除指定分层记忆条目（严格按 userId 归属校验）。"""
+    import episodic
+    ok = episodic.delete_episode(user.id, episode_id)
+    if not ok:
+        raise HTTPException(404, "episode not found")
     return {"ok": True}
 
 
@@ -867,6 +963,13 @@ async def execute_chat_run(
             asyncio.create_task(asyncio.to_thread(_write))
             return 1  # 已调度（异步执行）
 
+        # 跨会话经历摘要：只挑与当前消息相关的过往对话摘要注入，不污染事实画像
+        try:
+            episodic = _episodic_summaries(user_id, message, exclude_tid=thread_id)
+        except Exception as e:
+            log.warning("历史摘要筛选失败（降级为空）user=%s: %s", user_id, e)
+            episodic = []
+
         async for event in run_agent(
             user_message=message,
             history=history,
@@ -876,6 +979,7 @@ async def execute_chat_run(
             user_id=user_id,
             memories=memories,
             clarification=clarification,
+            episodic_summaries=episodic,
             on_memory_write=memory_writer,
             run_id=run_id,
             auto_model=auto_model,
@@ -894,10 +998,15 @@ async def execute_chat_run(
                 if assistant_text:
                     thread.messages.append({"role": "assistant", "content": assistant_text})
                 _threads.persist(thread_id)  # 会话写穿 Redis（跨重启保留）
-                # 聊满 5 轮且尚无标题 → 后台生成一次标题（不阻塞 SSE，只改一次）
+                # 聊满 5 轮且尚无标题/摘要 → 后台各生成一次（不阻塞 SSE，只改一次）
                 from title import TITLE_ROUNDS
-                if not thread.title and sum(1 for m in thread.messages if m.get("role") == "user") >= TITLE_ROUNDS:
-                    asyncio.create_task(ensure_thread_title(user_id, thread_id))
+                from summary import SUMMARY_ROUNDS
+                user_rounds = sum(1 for m in thread.messages if m.get("role") == "user")
+                if user_rounds >= TITLE_ROUNDS:
+                    if not thread.title:
+                        asyncio.create_task(ensure_thread_title(user_id, thread_id))
+                    if not thread.summary:
+                        asyncio.create_task(ensure_thread_summary(user_id, thread_id))
     except Exception as e:
         error = str(e)
         log.exception("chat 执行失败 runId=%s user=%s: %s", run_id, user_id, e)

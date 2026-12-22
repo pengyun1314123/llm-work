@@ -1,9 +1,12 @@
-"""统一存储层：Redis 优先，Redis 不可用时自动降级为进程内内存。
+"""统一存储层：Redis（热缓存）+ SQLite（episode 事实源）+ 内存（降级）三层。
 
 业内标准做法（12-factor / 云原生存储选型）：
 - 会话（短期记忆）、run 事件缓冲、任务注册表、用户设置都走这里，接口统一；
 - REDIS_URL 可配置（默认 redis://127.0.0.1:6379/0），启动时 PING 探活；
 - Redis 挂了/没装 → 全量降级内存，功能不缺失（代价：跨重启持久化不可用）；
+- **episode（L1/L2 分层记忆）特例**：SQLite（.data/episodic.db）为事实源（source of
+  truth，无 TTL 永久保留），Redis 仅作热缓存镜像——热读走 Redis（低延迟），列表/持久
+  走 SQLite；Redis TTL 到期或重启丢数据不影响 episode 存活；附 FTS5 trigram 中文检索。
 - 跨进程 MQ 通知（stream/pubsub/bus 三级）：
   1. Redis Streams 消费组（**要求 Redis >= 5.0**，2018-10 发布）：XADD 持久化
      （maxlen 2000 / TTL 24h）→ 桥接线程 XREADGROUP 消费 → 投递 PushBus 后 XACK；
@@ -14,7 +17,10 @@
   前端与业务代码均不感知底层实现，可无痛切换。
 
 Key 设计（均带 TTL，避免无限膨胀）：
-  llmwork:thread:{uid}:{tid}      JSON   会话消息            TTL 7 天
+  llmwork:thread:{uid}:{tid}      JSON   会话消息（L0 原始对话热窗口）TTL 7 天
+                                         （原文另有 .data/raw/raw-*.jsonl 永久归档）
+  llmwork:episode:{uid}:{eid}     JSON   分层记忆 episode（L1/L2）Redis 热镜像 TTL 180 天；
+                                         事实源在 SQLite（episodic.db），无 TTL
   llmwork:run:{run_id}:meta       Hash   owner/done/created  TTL 24 小时
   llmwork:run:{run_id}:frames     List   SSE data 帧（不带 id 行，seq=索引+1）
   llmwork:task:{run_id}           JSON   任务记录             TTL 7 天
@@ -26,13 +32,16 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
 import time
 from collections import deque
+from pathlib import Path
 
 REDIS_URL = "redis://127.0.0.1:6379/0"
 
 TTL_THREAD = 7 * 86400
+TTL_EPISODE = 180 * 86400   # 分层记忆 episode 独立保留，远长于会话的 7 天
 TTL_RUN = 24 * 3600
 TTL_TASK = 7 * 86400
 TTL_STREAM = 24 * 3600
@@ -65,7 +74,7 @@ class Store:
     - "bus"   ：无 Redis，进程内 PushBus
     """
 
-    def __init__(self, url: str | None = None):
+    def __init__(self, url: str | None = None, db_path: str | None = None):
         self._r = None
         self._err = ""
         self._url = url or REDIS_URL
@@ -73,14 +82,18 @@ class Store:
         self._bridge_r = None          # 桥接专用客户端（阻塞读需要更长 socket 超时）
         self.redis_version = ""
         self.mq_mode = "bus"           # stream | pubsub | bus
+        self.db_path = db_path or str(Path(__file__).parent / ".data" / "episodic.db")
+        self.db_error = ""
         # 内存降级用
         self._m_threads: dict[str, dict] = {}
+        self._m_episodes: dict[str, dict] = {}
         self._m_runs: dict[str, dict] = {}
         self._m_tasks: dict[str, dict] = {}
         self._m_settings: dict[str, dict] = {}
         # MQ 观测：最近通知环形缓冲 + 计数器（管理页 Topic 状态用；进程内，重启清零）
         self.notify_log: deque = deque(maxlen=100)
         self.notify_stats = {"published": 0, "viaStream": 0, "viaPubsub": 0, "viaBus": 0}
+        self._init_sqlite()
         try:
             import redis as redis_mod
 
@@ -134,9 +147,11 @@ class Store:
 
     # ---- 会话（短期记忆）持久化 ----
 
-    def save_thread(self, uid: str, tid: str, messages: list, created_at: float, title: str = "") -> None:
+    def save_thread(self, uid: str, tid: str, messages: list, created_at: float,
+                    title: str = "", summary: str = "") -> None:
         key = f"llmwork:thread:{uid}:{tid}"
-        data = json.dumps({"messages": messages, "created_at": created_at, "title": title}, ensure_ascii=False)
+        data = json.dumps({"messages": messages, "created_at": created_at,
+                           "title": title, "summary": summary}, ensure_ascii=False)
         if self._r:
             try:
                 self._r.set(key, data, ex=TTL_THREAD)
@@ -173,6 +188,7 @@ class Store:
                             "messages": d.get("messages", []),
                             "created_at": d.get("created_at", 0),
                             "title": d.get("title", ""),
+                            "summary": d.get("summary", ""),
                         })
                 return sorted(out, key=lambda x: -x["created_at"])
             except Exception:
@@ -185,6 +201,7 @@ class Store:
                         "messages": d.get("messages", []),
                         "created_at": d.get("created_at", 0),
                         "title": d.get("title", ""),
+                        "summary": d.get("summary", ""),
                     })
         return sorted(out, key=lambda x: -x["created_at"])
 
@@ -198,6 +215,210 @@ class Store:
                 pass
         with self._lock:
             self._m_threads.pop(key, None)
+
+    # ---- SQLite：episode 事实源（无 TTL 永久保留）+ FTS5 中文检索 ----
+
+    def _init_sqlite(self) -> None:
+        """episode 事实源库：三列表 + FTS5 trigram（中文子串匹配，SQLite >= 3.34）。"""
+        self._db: sqlite3.Connection | None = None
+        self._db_lock = threading.RLock()
+        try:
+            if self.db_path != ":memory:":
+                Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+            db = sqlite3.connect(self.db_path, check_same_thread=False)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS episodes(
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    thread_id TEXT DEFAULT '',
+                    level TEXT DEFAULT 'L1',
+                    created_at REAL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_ep_user
+                    ON episodes(user_id, created_at DESC);
+                CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+                    eid UNINDEXED, user_id UNINDEXED, summary, tokenize='trigram'
+                );
+            """)
+            db.commit()
+            self._db = db
+        except Exception as e:
+            self._db = None
+            self.db_error = str(e)[:200]
+        else:
+            # 旧版迁移：此前 episode 只存 Redis（TTL 180 天），启动时一次性回填 SQLite
+            self._migrate_redis_episodes()
+
+    def _migrate_redis_episodes(self) -> int:
+        """把 Redis 里仅存的 episode 回填 SQLite（INSERT OR IGNORE 幂等；仅初始化时调用）。"""
+        if not self._db or not self._r:
+            return 0
+        n = 0
+        try:
+            for key in self._r.scan_iter(match="llmwork:episode:*"):
+                raw = self._r.get(key)
+                if not raw:
+                    continue
+                try:
+                    d = json.loads(raw)
+                except Exception:
+                    continue
+                eid = key.rsplit(":", 1)[-1]
+                uid = d.get("userId", "")
+                if not uid:
+                    continue
+                with self._db_lock:
+                    cur = self._db.execute(
+                        "INSERT OR IGNORE INTO episodes(id,user_id,data,thread_id,level,created_at)"
+                        " VALUES(?,?,?,?,?,?)",
+                        (eid, uid, json.dumps(d, ensure_ascii=False),
+                         d.get("threadId", ""), d.get("level", "L1"),
+                         d.get("createdAt", 0.0)),
+                    )
+                    if cur.rowcount:
+                        n += 1
+                        self._db.execute(
+                            "INSERT OR IGNORE INTO episodes_fts(eid,user_id,summary) VALUES(?,?,?)",
+                            (eid, uid, d.get("summary", "")),
+                        )
+            if n:
+                self._db.commit()
+        except Exception:
+            return n
+        return n
+
+    def _ep_row(self, data: dict) -> tuple:
+        return (
+            data.get("id", ""), data.get("userId", ""),
+            json.dumps(data, ensure_ascii=False),
+            data.get("threadId", ""), data.get("level", "L1"),
+            data.get("createdAt", 0.0),
+        )
+
+    def _ep_write_sqlite(self, data: dict) -> None:
+        if not self._db:
+            return
+        with self._db_lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO episodes(id,user_id,data,thread_id,level,created_at)"
+                " VALUES(?,?,?,?,?,?)", self._ep_row(data),
+            )
+            self._db.execute("DELETE FROM episodes_fts WHERE eid=?", (data.get("id", ""),))
+            self._db.execute(
+                "INSERT INTO episodes_fts(eid,user_id,summary) VALUES(?,?,?)",
+                (data.get("id", ""), data.get("userId", ""), data.get("summary", "")),
+            )
+            self._db.commit()
+
+    def _ep_delete_sqlite(self, eid: str) -> bool:
+        if not self._db:
+            return False
+        with self._db_lock:
+            cur = self._db.execute("DELETE FROM episodes WHERE id=?", (eid,))
+            self._db.execute("DELETE FROM episodes_fts WHERE eid=?", (eid,))
+            self._db.commit()
+            return bool(cur.rowcount)
+
+    def search_episodes_fts(self, uid: str, query: str, limit: int = 12) -> list[dict]:
+        """FTS5 trigram 中文子串匹配：返回命中的 episode 列表（供关键词通道补候选）。"""
+        q = (query or "").strip()
+        if not self._db or len(q) < 3:  # trigram 最少 3 字符
+            return []
+        try:
+            with self._db_lock:
+                rows = self._db.execute(
+                    "SELECT e.data FROM episodes_fts f"
+                    " JOIN episodes e ON e.id = f.eid"
+                    " WHERE episodes_fts MATCH ? AND f.user_id = ? LIMIT ?",
+                    (q, uid, limit),
+                ).fetchall()
+            return [json.loads(r[0]) for r in rows]
+        except Exception:
+            return []
+
+    @property
+    def sqlite_ready(self) -> bool:
+        return self._db is not None
+
+    # ---- 分层记忆 episode（L1 会话摘要 / L2 主题聚合）----
+    # SQLite 事实源（无 TTL）+ Redis 热缓存镜像（TTL 180 天）+ 内存兜底
+
+    def save_episode(self, uid: str, eid: str, data: dict) -> None:
+        key = f"llmwork:episode:{uid}:{eid}"
+        self._ep_write_sqlite(data)  # 事实源，写失败会在 db_error 留痕
+        if self._r:
+            try:
+                self._r.set(key, json.dumps(data, ensure_ascii=False), ex=TTL_EPISODE)
+                return
+            except Exception:
+                pass
+        with self._lock:
+            self._m_episodes[key] = json.loads(json.dumps(data, ensure_ascii=False))
+
+    def get_episode(self, uid: str, eid: str) -> dict | None:
+        key = f"llmwork:episode:{uid}:{eid}"
+        if self._r:
+            try:
+                raw = self._r.get(key)
+                if raw:
+                    return json.loads(raw)
+            except Exception:
+                pass
+        if self._db:
+            try:
+                with self._db_lock:
+                    row = self._db.execute(
+                        "SELECT data FROM episodes WHERE id=?", (eid,)).fetchone()
+                if row:
+                    return json.loads(row[0])
+            except Exception:
+                pass
+        with self._lock:
+            return self._m_episodes.get(key)
+
+    def list_episodes(self, uid: str) -> list[dict]:
+        """列表走 SQLite 事实源（Redis 镜像可能 TTL 到期/不完整，不做列表来源）。"""
+        if self._db:
+            try:
+                with self._db_lock:
+                    rows = self._db.execute(
+                        "SELECT data FROM episodes WHERE user_id=?"
+                        " ORDER BY created_at DESC", (uid,)).fetchall()
+                return [json.loads(r[0]) for r in rows]
+            except Exception:
+                pass
+        prefix = f"llmwork:episode:{uid}:"
+        out: list[dict] = []
+        if self._r:
+            try:
+                for key in self._r.scan_iter(match=prefix + "*"):
+                    raw = self._r.get(key)
+                    if raw:
+                        out.append(json.loads(raw))
+                return sorted(out, key=lambda x: -x.get("createdAt", 0))
+            except Exception:
+                pass
+        with self._lock:
+            for key, d in self._m_episodes.items():
+                if key.startswith(prefix):
+                    out.append(d)
+        return sorted(out, key=lambda x: -x.get("createdAt", 0))
+
+    def delete_episode(self, uid: str, eid: str) -> bool:
+        key = f"llmwork:episode:{uid}:{eid}"
+        ok_sql = self._ep_delete_sqlite(eid)
+        ok_cache = False
+        if self._r:
+            try:
+                ok_cache = bool(self._r.delete(key))
+            except Exception:
+                pass
+        with self._lock:
+            ok_cache = ok_cache or (self._m_episodes.pop(key, None) is not None)
+        return ok_sql or ok_cache
 
     # ---- run 事件缓冲（断点续传，跨重启可回放）----
 

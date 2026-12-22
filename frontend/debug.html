@@ -46,6 +46,8 @@
   .thread-item:hover{background:var(--panel2)}
   .thread-item.active{background:var(--panel2);border-left:2px solid var(--accent)}
   .thread-item .tid{font-family:ui-monospace,Menlo,monospace;font-size:11.5px}
+  .thread-item .title{font-size:12.5px;color:var(--text);margin:2px 0}
+  .thread-item .summary{font-size:11.5px;color:var(--muted);line-height:1.5;margin-top:3px}
   .thread-item .meta{font-size:10.5px;color:var(--muted);margin-top:3px}
   .empty{color:var(--muted);font-size:12.5px;padding:26px;text-align:center;line-height:1.8}
   /* 记忆条目 */
@@ -58,6 +60,9 @@
   .fact .del:disabled{opacity:.5;cursor:default}
   .fact.superseded{opacity:.55}
   .fact.superseded > span:nth-child(2){text-decoration:line-through}
+  .lvl{font-size:10px;padding:1px 7px;border-radius:9px;font-weight:600;flex-shrink:0}
+  .lvl.L1{background:#1f6feb33;color:#79b8ff}
+  .lvl.L2{background:#8b5cf633;color:#c4a3ff}
   .conflict-box{padding:10px 14px;background:rgba(210,153,34,.1);border-bottom:1px solid var(--border);font-size:12px;line-height:1.6;color:var(--warn)}
   .conflict-box b{display:block;margin-bottom:4px}
   /* 消息时间线 */
@@ -123,9 +128,24 @@
       </div>
     </div>
 
+    <hr style="border:none;border-top:1px solid var(--border);margin:22px 0;max-width:1200px">
+
+    <div class="section-title">② 分层记忆（L0 原始 → L1 摘要 → L2 主题 → L3 画像）</div>
+    <div class="col" style="max-width:1200px">
+      <div class="col-head">
+        <span>🗂️ 经历记忆 episode <span class="cnt" id="epiCnt">--</span></span>
+        <span style="display:flex;gap:8px;align-items:center">
+          <span class="cnt" id="epiPolicy">--</span>
+          <button style="padding:3px 9px;font-size:11px" onclick="consolidateEpisodes()">✨ 合并主题（L1→L2）</button>
+        </span>
+      </div>
+      <div style="padding:8px 14px;border-bottom:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap" id="epiLevels"></div>
+      <div id="episodes" style="max-height:340px;overflow-y:auto"></div>
+    </div>
+
     <div id="detailBox" style="max-width:1200px;display:none">
       <hr style="border:none;border-top:1px solid var(--border);margin:22px 0">
-      <div class="section-title" id="detailTitle">② 会话详情</div>
+      <div class="section-title" id="detailTitle">③ 会话详情</div>
 
       <div class="section-title">短期记忆（会话消息时间线）</div>
       <div class="col" style="max-height:400px;overflow-y:auto" id="msgs"></div>
@@ -140,10 +160,11 @@
     </div>
 
     <div class="hint">
-      说明：<b>长期记忆</b>由 mem0 自动抽取（每轮对话后写入"用户说…助理回应…"的摘要），跨会话持久，存于 .mem0_data；
-      <b>短期记忆</b>是当前会话的消息列表（内存态，后端重启清空）；<b>上下文结构体</b>复刻编排器逻辑——
-      system prompt（含插件增量与记忆注入）+ 最近 12 条历史窗口，可切换 Agent 对比不同人设下的实际上下文。
-      数据均按登录用户隔离，任何人看不到别人的记忆与会话。
+      说明：<b>分层记忆</b>分四层——L0 原始对话（会话 messages，TTL 7 天热窗口；原文另有 .data/raw JSONL 永久归档）、L1 会话摘要 episode（SQLite episodic.db 事实源，无 TTL 永久保留，Redis 仅热缓存）、
+      L2 主题聚合块（L1 归并）、L3 事实画像（mem0 + .mem0_data，即左栏「长期记忆」，只收稳定事实）；
+      经历记忆与事实画像严格分离，闲聊不污染画像。注入时按「向量 + 关键词 RRF 融合 × 时效衰减」挑最相关的 ≤3 条，附「冲突以当前对话为准」声明。
+      <b>短期记忆</b>是当前会话消息列表；<b>上下文结构体</b>复刻编排器逻辑（system prompt + 插件增量 + 记忆注入 + 最近 12 条历史窗口）。
+      数据均按登录用户隔离。
     </div>
   </div>
 
@@ -184,13 +205,14 @@ async function gateLogin(){
 
 async function loadAll(){
   try{
-    const [me, profile, mem, threads] = await Promise.all([
-      jget("/api/me"), jget("/api/debug/profile"), jget("/api/debug/memory"), jget("/api/debug/threads")
+    const [me, profile, mem, threads, episodes] = await Promise.all([
+      jget("/api/me"), jget("/api/debug/profile"), jget("/api/debug/memory"), jget("/api/debug/threads"), jget("/api/debug/episodes")
     ]);
     $("userChip").textContent = "👤 "+me.name+"（"+me.userId+"）";
     renderStats(profile);
     renderFacts(mem);
     renderThreads(threads.threads||[]);
+    renderEpisodes(episodes);
     // Agent 下拉
     const ag = await jget("/api/agents");
     agents = ag.agents||[];
@@ -212,7 +234,8 @@ function renderStats(p){
   const items = [
     ["用户", `${p.user.name} <small>${esc(p.user.userId)}</small>`],
     ["会话数（短期记忆容器）", p.threads.count],
-    ["长期记忆条数", `${p.longTermMemory.activeCount??p.longTermMemory.count} <small>有效 · 取代 ${p.longTermMemory.supersededCount||0} · 待澄清 ${p.longTermMemory.pendingConflicts||0} · 均权 ${p.longTermMemory.avgScore||0}</small>`],
+    ["长期记忆条数", `${p.longTermMemory.activeCount??p.longTermMemory.count} <small>事实画像 · 有效 · 取代 ${p.longTermMemory.supersededCount||0} · 待澄清 ${p.longTermMemory.pendingConflicts||0} · 均权 ${p.longTermMemory.avgScore||0}</small>`],
+    ["分层记忆 episode", `${(p.episodicMemory&&p.episodicMemory.l1Count)||0} <small>L1 摘要 · L2 主题 ${(p.episodicMemory&&p.episodicMemory.l2Count)||0} · SQLite 持久化（无 TTL）</small>`],
     ["RAG 文档块", (p.rag&&p.rag.count!==undefined)?p.rag.count:(p.rag&&p.rag.error?"读取失败":"0")],
     ["定时任务", s.length],
     ["已启用插件", (p.pluginsEnabled||[]).join(", ")||"无"],
@@ -271,14 +294,69 @@ async function deleteFact(id, btn){
   }
 }
 
+function renderEpisodes(data){
+  const items = data.items||[];
+  const st = data.stats||{};
+  $("epiCnt").textContent = items.length+" 条";
+  const rt = st.retrieval||{};
+  $("epiPolicy").textContent = `混合召回：向量+关键词 RRF · 半衰期 ${rt.decay||"-"} · 上限 ${rt.maxInject||"-"} 条`;
+  $("epiLevels").innerHTML = Object.entries(st.levels||{}).map(([k,v])=>`<span class="tag">${esc(k)} ${esc(v)}</span>`).join("");
+  const box = $("episodes");
+  if(!items.length){ box.innerHTML='<div class="empty">暂无分层记忆<br>会话聊满 5 轮或切换对话生成 L1 摘要；点「合并主题」归并成 L2</div>'; return; }
+  box.innerHTML = items.map((it,i)=>{
+    const bits = [];
+    if(it.threadId) bits.push("会话 "+it.threadId.slice(-6));
+    if(it.memberIds && it.memberIds.length) bits.push("归并 "+it.memberIds.length+" 条 L1");
+    bits.push("创建于 "+fmtTs(it.createdAt));
+    return `<div class="fact"><span class="idx">${String(i+1).padStart(2,"0")}</span>
+      <span class="lvl ${esc(it.level)}">${esc(it.level)}</span>
+      <span style="flex:1">${esc(it.summary)}</span>
+      ${bits.length?`<span class="tag">${esc(bits.join(" · "))}</span>`:""}
+      <button class="del" data-id="${esc(it.id)}" title="删除这条 episode">🗑 删除</button></div>`;
+  }).join("");
+  box.querySelectorAll(".fact .del").forEach(btn=>{
+    btn.onclick = () => deleteEpisode(btn.dataset.id, btn);
+  });
+}
+
+async function deleteEpisode(eid, btn){
+  if(!confirm("确定删除这条分层记忆？删除后不影响原始会话，但不会再注入上下文。")) return;
+  btn.disabled = true;
+  try{
+    const r = await fetch(API+"/api/episodes/"+encodeURIComponent(eid),
+      {method:"DELETE", headers: token?{"Authorization":"Bearer "+token}:{}});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(j.detail||("HTTP "+r.status));
+    await loadAll();
+  }catch(e){
+    btn.disabled = false;
+    alert("删除失败："+e.message);
+  }
+}
+
+async function consolidateEpisodes(){
+  try{
+    const r = await fetch(API+"/api/episodes/consolidate",
+      {method:"POST", headers: token?{"Authorization":"Bearer "+token}:{}});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(j.detail||("HTTP "+r.status));
+    alert("主题聚合完成：新增 "+j.result.created+" 个 L2 主题块（共 "+j.result.themes+" 个）");
+    await loadAll();
+  }catch(e){
+    alert("聚合失败："+e.message);
+  }
+}
+
 function renderThreads(threads){
   $("threadCnt").textContent = threads.length+" 个";
   const box=$("threads");
   if(!threads.length){ box.innerHTML='<div class="empty">暂无会话<br>去对话页聊一轮，会话会出现在这里</div>'; return; }
   box.innerHTML = threads.map(t=>`
     <div class="thread-item" data-tid="${esc(t.id)}">
+      ${t.title?`<div class="title">${esc(t.title)}</div>`:""}
       <div class="tid">${esc(t.id)}</div>
-      <div class="meta">${t.messageCount} 条消息 · 创建于 ${fmtTs(t.createdAt)}</div>
+      ${t.summary?`<div class="summary">摘要：${esc(t.summary)}</div>`:""}
+      <div class="meta">${t.messageCount} 条消息 · 创建于 ${fmtTs(t.createdAt)}${t.summary?" · 已有经历摘要":" · 暂无摘要（满 5 轮或切换对话时生成）"}</div>
     </div>`).join("");
   box.querySelectorAll(".thread-item").forEach(el=>{
     el.onclick=()=>{ curThread=el.dataset.tid; box.querySelectorAll(".thread-item").forEach(x=>x.classList.toggle("active",x===el)); loadDetail(); };

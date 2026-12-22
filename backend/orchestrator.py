@@ -109,6 +109,7 @@ async def run_agent(
     model: str | None = None,
     user_id: str = "anonymous",
     memories: list[str] | None = None,
+    episodic_summaries: list[dict] | None = None,
     clarification: str | None = None,
     on_memory_write=None,
     force_agent_id: str | None = None,
@@ -268,6 +269,21 @@ async def run_agent(
         system_prompt += (f"\n\n以下是关于该用户的已知记忆，请酌情参考：\n{mem_block}"
                           "\n（注：以上为历史画像，若与用户当前对话冲突，以当前对话为准。）")
         yield custom("memory_loaded", {"count": len(memories), "items": memories[:5]})
+    if episodic_summaries:
+        epi_lines = []
+        for e in episodic_summaries:
+            s = e.get("summary", "")
+            if not s:
+                continue
+            tag = "主题" if e.get("level") == "L2" else "对话"
+            epi_lines.append(f"- [{tag}] {s}")
+        if epi_lines:
+            system_prompt += (
+                "\n\n以下是你与该用户过往对话的分层经历摘要（L1 对话片段 / L2 主题归纳，"
+                "仅供回溯上下文，不代表用户当前立场或长期画像，与当前对话冲突时以当前对话为准）：\n"
+                + "\n".join(epi_lines)
+            )
+            yield custom("episodic_loaded", {"count": len(episodic_summaries), "items": episodic_summaries})
     if clarification:
         system_prompt += "\n\n" + clarification
     # 知识库清单注入：仅在门控判定本轮相关时注入，且措辞收紧为「主题明确相关才检索」
