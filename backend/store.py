@@ -23,6 +23,7 @@ Key 设计（均带 TTL，避免无限膨胀）：
                                          事实源在 SQLite（episodic.db），无 TTL
   llmwork:run:{run_id}:meta       Hash   owner/done/created  TTL 24 小时
   llmwork:run:{run_id}:frames     List   SSE data 帧（不带 id 行，seq=索引+1）
+                                         TTL：进行中 24 小时；run 结束（done）后缩短为 6 小时回看窗口
   llmwork:task:{run_id}           JSON   任务记录             TTL 7 天
   llmwork:tasks:all               Set    全部任务 id（启动恢复扫描用）
   llmwork:setting:{uid}           Hash   用户设置            TTL 30 天
@@ -43,6 +44,7 @@ REDIS_URL = "redis://127.0.0.1:6379/0"
 TTL_THREAD = 7 * 86400
 TTL_EPISODE = 180 * 86400   # 分层记忆 episode 独立保留，远长于会话的 7 天
 TTL_RUN = 24 * 3600
+TTL_RUN_DONE = 6 * 3600     # run 结束后 frames 回看窗口缩到 6 小时（进行中保持 24h）
 TTL_TASK = 7 * 86400
 TTL_STREAM = 24 * 3600
 
@@ -459,6 +461,10 @@ class Store:
                 mapping["error"] = error[:300]
             self._r.hset(f"llmwork:run:{run_id}:meta", mapping=mapping)
             self._r.expire(f"llmwork:run:{run_id}:meta", TTL_RUN)
+            # run 已结束且客户端收完帧：回放价值只剩「回看刚结束的回答」，frames 缩到 6h。
+            # frames 过期后 load_run 会重建 done=1 的空缓冲，续传请求立即结束、无副作用；
+            # 会话最终文本在 thread key（TTL 7 天）里独立存在，不受影响。
+            self._r.expire(f"llmwork:run:{run_id}:frames", TTL_RUN_DONE)
         except Exception:
             pass
 

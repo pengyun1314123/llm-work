@@ -276,3 +276,57 @@ def test_episodes_api_crud(monkeypatch):
             assert client.delete("/api/episodes/" + eid, headers=h).status_code == 404
         finally:
             episodic.store = real_store
+
+
+def test_mark_run_done_shrinks_frames_ttl(monkeypatch):
+    """run 结束后：frames TTL 从 24h 缩到 1h（回看窗口），meta 保持 24h。"""
+    import store as store_mod
+
+    class FakePipe:
+        def __init__(self):
+            self.ops = []
+        def hset(self, *a, **kw):
+            self.ops.append(("hset", a, kw)); return self
+        def expire(self, key, ttl):
+            self.ops.append(("expire", key, ttl)); return self
+        def execute(self):
+            return []
+        def delete(self, *a, **kw):
+            self.ops.append(("delete", a, kw)); return self
+        def rpush(self, key, body):
+            self.ops.append(("rpush", key, body)); return self
+        def ltrim(self, key, lo, hi):
+            self.ops.append(("ltrim", key, lo, hi)); return self
+
+    class FakeRedis:
+        def __init__(self):
+            self.pipes = []
+            self.expires = {}   # mark_run_done 走直连 expire
+        def pipeline(self):
+            p = FakePipe()
+            self.pipes.append(p)
+            return p
+        def hset(self, key, mapping=None, **kw):
+            return 1
+        def expire(self, key, ttl):
+            self.expires[key] = ttl
+            return 1
+        def scan_iter(self, match=None):
+            return iter(())
+        def get(self, key):
+            return None
+
+    s = store_mod.Store(url="redis://127.0.0.1:1", db_path=":memory:")
+    fake = FakeRedis()
+    s._r = fake
+    # 进行中：append_frame 保持 24h TTL + 2000 截断
+    s.append_frame("run-x", "data: {}")
+    ap = fake.pipes[-1]
+    assert ("expire", "llmwork:run:run-x:frames", store_mod.TTL_RUN) in ap.ops
+    assert ("ltrim", "llmwork:run:run-x:frames", -2000, -1) in ap.ops
+    # 结束：frames 缩到 1h，meta 仍 24h
+    s.mark_run_done("run-x", "")
+    assert fake.expires == {
+        "llmwork:run:run-x:meta": store_mod.TTL_RUN,        # meta 保持 24h
+        "llmwork:run:run-x:frames": store_mod.TTL_RUN_DONE,  # frames 缩到 1h
+    }

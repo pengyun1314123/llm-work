@@ -227,7 +227,7 @@ docs/       开源调研、特性清单与选型建议
 | 数据 | Redis Key | TTL |
 |---|---|---|
 | 会话（短期记忆） | `llmwork:thread:{uid}:{tid}` | 7 天 |
-| run 事件缓冲（断点续传帧） | `llmwork:run:{run_id}:frames/meta` | 24 小时 |
+| run 事件缓冲（断点续传帧） | `llmwork:run:{run_id}:frames/meta` | meta 24 小时；frames 进行中 24 小时，run 结束（done）后缩短为 6 小时回看窗口 |
 | 任务记录 | `llmwork:task:{run_id}` | 7 天 |
 | 用户设置 | `llmwork:setting:{uid}` | 30 天 |
 | MQ 通知流（Streams） | `llmwork:stream:notify`（消费组 `bridge`，maxlen 2000） | 24 小时 |
