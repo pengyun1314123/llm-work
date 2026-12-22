@@ -54,13 +54,16 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | SSE 流式返回（AG-UI 事件，带序号） | P0 | `backend/events.py` `backend/app.py` |
 | 人工确认（Human-in-the-loop，含竞态修复） | P0 | `backend/orchestrator.py` |
 | 会话与上下文管理 | P0 | `backend/app.py`（内存，可换 Redis） |
-| 对话框 UI（流式/工具卡/确认卡/会话切换） | P0 | `frontend/index.html` |
+| 意图路由（轻量模型分类到 Agent + 置信度/理由可视化 + 关键词降级；仅按当前消息分类，不混入历史话题以免上文污染） | P0 | `backend/intent.py` |
+| 对话框 UI（流式/工具卡/确认卡/会话切换；展示 `rag_gate` 门控未检索原因） | P0 | `frontend/index.html` |
+| **会话标题自动生成**（session id 创建时唯一确定且不变；独立 `title` 字段用轻量模型总结对话主题，只生成一次、生成后锁定；触发条件：当前会话聊满 5 轮或切换新对话时对旧会话补生成；模型失败降级为首条用户消息前缀；经 `thread_titled` 推送实时刷新列表） | S3 | `backend/title.py` `backend/app.py` `backend/store.py` `frontend/index.html` |
 | **MCP 真实外部工具**（stdio 协议） | P1/S2 | `backend/mcp_client.py` `backend/mcp_server/tools_server.py` |
 | **长期记忆**（mem0 + 本地 Qdrant，应用侧硬隔离） | P1/S2 | `backend/memory.py` |
 | **可恢复任务**（任务注册表：running/done/failed/interrupted；跨重启遗留任务启动恢复，`AUTO_RESUME_TASKS=1` 全局自动继续或按用户设置，页面可手动继续/放弃） | S3+ | `backend/tasks.py` `backend/store.py` |
 | **统一存储层 Redis 优先 + 内存降级**（会话/run 缓冲/任务/用户设置；Redis 不可用自动降级内存，health 上报后端状态） | S3+ | `backend/store.py` |
 | **后台异步任务 + MQ 通知**（工作流改为异步：立即返回 taskId，完成/失败经 MQ → /api/events 推送前端 toast。MQ 三级：**Redis ≥5.0 → Streams 消费组**（XADD 持久化 24h/maxlen 2000、桥接 XREADGROUP+XACK at-least-once、崩溃遗留 pending 重启领回重投）；**<5.0 → 自动降级 Pub/Sub**（即发即失）；**无 Redis → 进程内 PushBus**。上层统一 `store.notify()` 单入口，前端零感知可切换） | S3+ | `backend/store.py` `backend/app.py`（_run_workflow_bg） |
-| **记忆写入治理**（三层管线：启发式闸门 → mem0 LLM 语义抽取只存事实摘要（ADD/UPDATE/DELETE/NOOP 去重更新）→ 后台异步写入不阻塞回复；注入截断 120 字；单用户 200 条封顶按权重淘汰） | P1 | `backend/memory.py`（is_worth_memorizing/add_conversation/prune_over_cap） |
+| **记忆写入治理**（四层管线：启发式规则闸门 → 事实性/置信度准入与冲突裁决 → mem0 LLM 语义抽取只存事实摘要（ADD/UPDATE/DELETE/NOOP）→ 后台异步写入不阻塞首字；注入截断 120 字并按置信度筛选；单用户 200 条封顶按权重淘汰） | P1 | `backend/memory.py`（is_worth_memorizing/judge_candidate/add_conversation/prune_over_cap） |
+| **记忆准入与冲突治理**（规则闸门排除假设/玩笑/角色扮演/测试话术 → 一次 LLM 事实性/置信度准入（<0.6 拒写，fail-closed）+ 冲突裁决；矛盾且非明确纠正 → 登记待澄清并在下一轮 system prompt 让助理反问，不自动覆盖；明确纠正的旧事实标 `superseded` 留审计；注入按 相关度×置信度×权重×时效 筛选，仅入选条目强化，附"冲突以当前对话为准"声明） | P1 | `backend/memory.py`（is_fact_like/judge_candidate/search_facts/mark_superseded/pending_clarification）`backend/app.py` `backend/orchestrator.py` |
 | **记忆权重与遗忘**（种子画像初始化、使用强化 +0.15、半衰期 14 天衰减、低权重遗忘） | P1 | `backend/memory.py`（score/reinforce/decay_and_forget） |
 | **JWT 鉴权 + 多租户隔离** | P1/S3 | `backend/auth.py` `backend/app.py` |
 | **可观测性**（OTel 语义 trace/span → JSONL） | P1/S3 | `backend/observability.py` |
@@ -68,9 +71,9 @@ cd /Users/apple/Desktop/gh_work/llm-work
 | **智能选模 + 成本控制**（复杂度→模型，token/成本看板） | P1/S3 | `backend/routing_policy.py` |
 | **多 Agent 协作 A2A**（Agent Card + 委派） | P2/S4 | `backend/a2a.py` |
 | **生成式 UI A2UI**（声明式组件树） | P2/S4 | `backend/a2ui.py` + 前端渲染器 |
-| **RAG 知识库**（句级智能切分：中英句边界对齐 + PDF 断词修复 + 缩写保护；智谱 embedding + Qdrant；本地/远端双知识源混合召回） | P2/S4 | `backend/rag.py` |
+| **RAG 知识库**（句级智能切分：中英句边界对齐 + PDF 断词修复 + 缩写保护；智谱 embedding + Qdrant；本地/远端双知识源混合召回；**按需触发治理**：相关度阈值 `MIN_RAG_SCORE=0.35` 过滤低分噪声 + `should_retrieve` 门控只在主题相关时挂载 rag_search 工具/注入清单 + 工具描述与清单注入措辞收紧，闲聊/常识/无关问题一轮直答不检索） | P2/S4 | `backend/rag.py` `backend/orchestrator.py` |
 | **知识库管理页**（文件导入 md/txt/pdf、片段级增删改即重新向量化、智谱远端库绑定、检索试验场） | S4+ | `frontend/kb.html` |
-| **调试系统页**（长期记忆权重/使用详情、短期记忆时间线、会话上下文结构体预览） | S7 | `backend/debug.py` `frontend/debug.html` |
+| **调试系统页**（长期记忆权重/置信度/取代与待澄清状态、单条手动删除、短期记忆时间线、会话上下文结构体预览；双栏各占一半宽度） | S7 | `backend/debug.py` `frontend/debug.html` `backend/memory.py` |
 | **Redis 管理页**（llmwork:* 数据概览/键浏览/在线编辑/删除/改 TTL，编辑保留原 TTL；Topic 状态：生产者/消费者登记、实时订阅数、最近消息环形日志；仅 admin，Redis 不可用时兜底查看内存数据） | S12 | `backend/redisadmin.py` `frontend/redis.html` |
 | **代码沙箱**（AST 白名单 + 受限 builtins） | P2/S4 | `backend/sandbox.py` |
 | **语音输入 / 朗读**（Web Speech API） | P2/S5 | 前端 `index.html` |
@@ -104,13 +107,13 @@ cd /Users/apple/Desktop/gh_work/llm-work
 - `POST /api/chat` — SSE 事件流（body: `{message, threadId?, provider?, model?, runId?, autoModel?, image?}`；
   Header `Last-Event-ID` 断点续传；Bearer token 决定用户；响应头 `X-Run-Id`）
 - `POST /api/confirm` — 提交人工确认（body: `{runId, toolCallId, approved}`）
-- `GET/DELETE /api/threads[/:id]` — 会话管理（按用户隔离）
+- `GET/DELETE /api/threads[/:id]` / `POST /api/threads/{id}/title` — 会话管理（按用户隔离；`GET` 列表/详情返回 `title`，`POST .../title` 触发一次标题生成，幂等只改一次）
 - `GET /api/memory` / `POST /api/memory/add` / `POST /api/memory/search` — 长期记忆
 - `GET /api/traces` / `GET /api/traces/{id}` — 可观测 trace 查询
 - `GET /api/cost` — 成本看板（估算）
 - `POST /api/rag/ingest` / `POST /api/rag/search` / `GET /api/rag/stats` — RAG 知识库
 - `POST /api/kb/upload`（md/txt/pdf 文件导入）· `GET/PUT/DELETE /api/kb/chunks`（片段级 CRUD，编辑即重新向量化）· `GET /api/kb/documents` · `DELETE /api/kb/document` · `POST /api/kb/search`（检索试验场）· `GET /api/kb/remote` / `POST /api/kb/remote/bind`（智谱远端知识库绑定，rag_search 混合召回本地+远端）
-- `GET /api/debug/profile` / `GET /api/debug/memory` / `GET /api/debug/threads[/{tid}]` — 调试系统（用户档案/长期记忆权重详情/短期记忆与会话上下文结构体；仅登录用户，按用户隔离）
+- `GET /api/debug/profile` / `GET /api/debug/memory` / `DELETE /api/debug/memory/{item_id}` / `GET /api/debug/threads[/{tid}]` — 调试系统（用户档案/长期记忆权重详情/按条删除指定记忆（严格校验归属，防跨用户删除）/短期记忆与会话上下文结构体；仅登录用户，按用户隔离）
 - `GET /api/redisadmin/overview` / `GET /api/redisadmin/keys` / `GET /api/redisadmin/key` — Redis 管理概览 / 键列表（SCAN）/ 键详情（仅 admin；只允许 llmwork:* 前缀）
 - `PUT /api/redisadmin/key`（编辑：string 整值 / hash 整表或单字段 / list·set 整表；未显式传 TTL 时保留原 TTL）· `POST /api/redisadmin/key/ttl` · `DELETE /api/redisadmin/key` — 键编辑 / 改 TTL / 删除
 - `GET /api/redisadmin/topics` — Topic 状态（只查 llmwork:notify:{uid}：生产者/消费者代码登记、MQ 模式（stream/pubsub/bus + 服务端版本与 Streams 最低版本 5.0）、stream 模式下 XLEN/pending/消费者/真实历史 XRANGE、桥接与 PushBus 统计）

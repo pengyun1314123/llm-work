@@ -43,15 +43,16 @@ def _rule_route(message: str) -> dict:
 
 
 async def route(message: str, history: list[dict] | None = None) -> dict:
-    """返回意图路由结果。history 只取最近若干条，避免超长。"""
+    """返回意图路由结果。
+
+    仅依据当前用户消息分类，不混入历史对话：历史话题（如上一条问过理财）会污染
+    意图判断，把"我在武汉"这类闲聊错判成上一轮的专业领域。history 参数保留以兼容调用方。
+    """
     catalog = "\n".join(
         f"- {a.id}: {a.name} - {a.description}" for a in AGENTS.values()
     )
     prompt = ROUTER_PROMPT.format(agents=catalog, message=message[:500])
     msgs = [{"role": "system", "content": prompt}]
-    if history:
-        for h in history[-4:]:
-            msgs.append({"role": h["role"], "content": str(h.get("content", ""))[:200]})
 
     try:
         msg = await chat_once("deepseek", msgs, temperature=0.0, timeout=20)

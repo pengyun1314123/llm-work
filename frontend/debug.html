@@ -36,10 +36,10 @@
   .stat .k{font-size:11px;color:var(--muted)}
   .stat .v{font-size:20px;font-weight:600;margin-top:4px}
   .stat .v small{font-size:11px;color:var(--muted);font-weight:400}
-  /* 双栏：长期记忆 + 会话 */
+  /* 双栏：长期记忆 + 会话（各占一半宽度） */
   .cols{display:flex;gap:16px;max-width:1200px;align-items:flex-start}
   .col{background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden}
-  .col-l{flex:0 0 300px} .col-r{flex:1}
+  .col-l,.col-r{flex:1 1 0;min-width:0}
   .col-head{padding:10px 14px;border-bottom:1px solid var(--border);font-size:12.5px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
   .col-head .cnt{font-size:11px;color:var(--muted);font-weight:400}
   .thread-item{padding:10px 14px;border-bottom:1px solid var(--border);cursor:pointer;font-size:12.5px}
@@ -49,8 +49,17 @@
   .thread-item .meta{font-size:10.5px;color:var(--muted);margin-top:3px}
   .empty{color:var(--muted);font-size:12.5px;padding:26px;text-align:center;line-height:1.8}
   /* 记忆条目 */
-  .fact{padding:9px 14px;border-bottom:1px solid var(--border);font-size:12.5px;line-height:1.6;display:flex;gap:8px}
+  .fact{padding:9px 14px;border-bottom:1px solid var(--border);font-size:12.5px;line-height:1.6;display:flex;flex-wrap:wrap;align-items:flex-start;gap:8px}
   .fact .idx{color:var(--accent2);font-family:ui-monospace,Menlo,monospace;flex-shrink:0}
+  .fact > span:nth-child(2){min-width:180px}
+  .fact .tag{flex-shrink:0}
+  .fact .del{margin-left:auto;padding:2px 8px;font-size:11px;color:var(--muted);background:transparent;flex-shrink:0}
+  .fact .del:hover{color:var(--bad);border-color:rgba(248,81,73,.5);background:rgba(248,81,73,.08)}
+  .fact .del:disabled{opacity:.5;cursor:default}
+  .fact.superseded{opacity:.55}
+  .fact.superseded > span:nth-child(2){text-decoration:line-through}
+  .conflict-box{padding:10px 14px;background:rgba(210,153,34,.1);border-bottom:1px solid var(--border);font-size:12px;line-height:1.6;color:var(--warn)}
+  .conflict-box b{display:block;margin-bottom:4px}
   /* 消息时间线 */
   .msg{padding:9px 14px;border-bottom:1px solid var(--border);font-size:12.5px;line-height:1.7}
   .msg .role{font-size:10px;padding:1px 7px;border-radius:9px;margin-right:8px;font-weight:600}
@@ -101,7 +110,11 @@
     <div class="cols">
       <div class="col col-l">
         <div class="col-head">🧠 长期记忆 <span class="cnt" id="factCnt">--</span></div>
-        <div style="padding:8px 14px;border-bottom:1px solid var(--border)"><span class="tag" id="policyTag">遗忘策略：--</span></div>
+        <div style="padding:8px 14px;border-bottom:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap">
+          <span class="tag" id="policyTag">遗忘策略：--</span>
+          <span class="tag" id="gateTag">准入策略：--</span>
+        </div>
+        <div id="conflictBox"></div>
         <div id="facts" style="max-height:520px;overflow-y:auto"></div>
       </div>
       <div class="col col-r">
@@ -199,7 +212,7 @@ function renderStats(p){
   const items = [
     ["用户", `${p.user.name} <small>${esc(p.user.userId)}</small>`],
     ["会话数（短期记忆容器）", p.threads.count],
-    ["长期记忆条数", `${p.longTermMemory.count} <small>种子 ${p.longTermMemory.seedCount||0} · 均权 ${p.longTermMemory.avgScore||0}</small>`],
+    ["长期记忆条数", `${p.longTermMemory.activeCount??p.longTermMemory.count} <small>有效 · 取代 ${p.longTermMemory.supersededCount||0} · 待澄清 ${p.longTermMemory.pendingConflicts||0} · 均权 ${p.longTermMemory.avgScore||0}</small>`],
     ["RAG 文档块", (p.rag&&p.rag.count!==undefined)?p.rag.count:(p.rag&&p.rag.error?"读取失败":"0")],
     ["定时任务", s.length],
     ["已启用插件", (p.pluginsEnabled||[]).join(", ")||"无"],
@@ -210,23 +223,52 @@ function renderStats(p){
 
 function renderFacts(mem){
   const items = mem.items || (mem.facts||[]).map(f=>({memory:f, score:null, use_count:0, seed:false}));
-  $("factCnt").textContent = items.length+" 条";
+  const active = items.filter(x=>!x.superseded).length;
+  $("factCnt").textContent = active+" 条有效"+(items.length>active?`（${items.length-active} 条已取代）`:"");
   const pol = mem.forgetPolicy;
   if(pol){
     $("policyTag").textContent = `遗忘策略：半衰期 ${pol.halfLifeDays} 天 · <${pol.forgetThreshold} 删除 · 每次使用 +${pol.boostPerUse}`;
   }
+  const gov = mem.governance || {};
+  $("gateTag").textContent = `准入：事实性判定 · 置信 ≥${gov.minFactConfidence??0.6} · 注入 ≥${gov.minInjectConfidence??0.5} · 矛盾先澄清`;
+  const pend = gov.pendingConflicts||[];
+  $("conflictBox").innerHTML = pend.length
+    ? `<div class="conflict-box"><b>⚠️ ${pend.length} 条记忆冲突待澄清（未自动写入，下次对话将请用户确认）</b>${pend.map(x=>`「${esc(x.old_fact)}」⇄「${esc(x.new_fact)}」`).join("<br>")}</div>`
+    : "";
   const box=$("facts");
   if(!items.length){ box.innerHTML='<div class="empty">暂无长期记忆<br>与助理对话几轮后 mem0 会自动抽取记忆</div>'; return; }
   box.innerHTML = items.map((it,i)=>{
     const bits = [];
     if(it.score!==null && it.score!==undefined) bits.push(`权重 ${it.score}`);
+    if(it.confidence!==null && it.confidence!==undefined) bits.push(`置信 ${it.confidence}`);
     if(it.use_count) bits.push(`用 ${it.use_count} 次`);
     if(it.seed) bits.push("种子画像");
+    if(it.superseded) bits.push("已被取代");
     if(it.last_used) bits.push("上次使用 "+fmtTs(it.last_used));
-    return `<div class="fact"><span class="idx">${String(i+1).padStart(2,"0")}</span>
+    return `<div class="fact${it.superseded?" superseded":""}"><span class="idx">${String(i+1).padStart(2,"0")}</span>
       <span style="flex:1">${esc(it.memory)}</span>
-      ${bits.length?`<span class="tag${it.seed?" on":""}">${esc(bits.join(" · "))}</span>`:""}</div>`;
+      ${bits.length?`<span class="tag${it.seed?" on":""}">${esc(bits.join(" · "))}</span>`:""}
+      ${it.id?`<button class="del" data-id="${esc(it.id)}" title="删除这条记忆">🗑 删除</button>`:""}</div>`;
   }).join("");
+  box.querySelectorAll(".fact .del").forEach(btn=>{
+    btn.onclick = () => deleteFact(btn.dataset.id, btn);
+  });
+}
+
+async function deleteFact(id, btn){
+  if(!id || !confirm("确定删除这条长期记忆吗？删除后不可恢复。")) return;
+  btn.disabled = true;
+  try{
+    const r = await fetch(API+"/api/debug/memory/"+encodeURIComponent(id),
+      {method:"DELETE", headers: token?{"Authorization":"Bearer "+token}:{}});
+    const j = await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(j.detail||("HTTP "+r.status));
+    await loadAll();
+    if(curThread) await loadDetail();
+  }catch(e){
+    btn.disabled = false;
+    alert("删除失败："+e.message);
+  }
 }
 
 function renderThreads(threads){

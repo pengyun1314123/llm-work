@@ -134,9 +134,9 @@ class Store:
 
     # ---- 会话（短期记忆）持久化 ----
 
-    def save_thread(self, uid: str, tid: str, messages: list, created_at: float) -> None:
+    def save_thread(self, uid: str, tid: str, messages: list, created_at: float, title: str = "") -> None:
         key = f"llmwork:thread:{uid}:{tid}"
-        data = json.dumps({"messages": messages, "created_at": created_at}, ensure_ascii=False)
+        data = json.dumps({"messages": messages, "created_at": created_at, "title": title}, ensure_ascii=False)
         if self._r:
             try:
                 self._r.set(key, data, ex=TTL_THREAD)
@@ -172,6 +172,7 @@ class Store:
                             "id": key.removeprefix(prefix),
                             "messages": d.get("messages", []),
                             "created_at": d.get("created_at", 0),
+                            "title": d.get("title", ""),
                         })
                 return sorted(out, key=lambda x: -x["created_at"])
             except Exception:
@@ -183,6 +184,7 @@ class Store:
                         "id": key.removeprefix(prefix),
                         "messages": d.get("messages", []),
                         "created_at": d.get("created_at", 0),
+                        "title": d.get("title", ""),
                     })
         return sorted(out, key=lambda x: -x["created_at"])
 

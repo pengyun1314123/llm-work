@@ -66,6 +66,7 @@ class Thread:
     id: str
     messages: list[dict] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    title: str = ""  # 独立显示标题（由模型总结，只生成一次；id 保持不变）
 
 
 class ThreadRegistry:
@@ -79,7 +80,8 @@ class ThreadRegistry:
         self.store = st
 
     def _from_stored(self, key: str, data: dict) -> Thread:
-        t = Thread(id=key, messages=data.get("messages", []), created_at=data.get("created_at", time.time()))
+        t = Thread(id=key, messages=data.get("messages", []),
+                   created_at=data.get("created_at", time.time()), title=data.get("title", ""))
         self._cache[key] = t
         return t
 
@@ -126,7 +128,7 @@ class ThreadRegistry:
         if not t:
             return
         uid, _, tid = key.partition("::")
-        self.store.save_thread(uid, tid, t.messages, t.created_at)
+        self.store.save_thread(uid, tid, t.messages, t.created_at, t.title)
 
 
 _threads = ThreadRegistry(store)
@@ -596,12 +598,39 @@ async def providers():
     }
 
 
+_title_inflight: set[str] = set()  # 防止 5 轮自动触发与切换触发并发重复生成
+
+
+async def ensure_thread_title(uid: str, tid: str) -> str:
+    """为会话生成一次显示标题（幂等：已有标题或正在生成时直接返回，只改一次）。"""
+    from title import generate_title
+    key = scoped_thread_id(uid, tid)
+    t = _threads.get(key)
+    if not t:
+        return ""
+    if t.title:
+        return t.title
+    if key in _title_inflight:
+        return ""
+    _title_inflight.add(key)
+    try:
+        title = await generate_title(t.messages)
+        if title:
+            t.title = title
+            _threads.persist(key)
+            store.notify(uid, {"type": "thread_titled", "threadId": tid, "title": title})
+        return title
+    finally:
+        _title_inflight.discard(key)
+
+
 @app.get("/api/threads")
 async def list_threads(user: User = Depends(current_user)):
     prefix = f"{user.id}::"
     return {
         "threads": [
-            {"id": t.id.removeprefix(prefix), "createdAt": t.created_at, "messageCount": len(t.messages)}
+            {"id": t.id.removeprefix(prefix), "createdAt": t.created_at,
+             "messageCount": len(t.messages), "title": t.title}
             for key, t in sorted(_threads.for_user(user.id), key=lambda x: -x[1].created_at)
             if key.startswith(prefix)
         ]
@@ -614,7 +643,17 @@ async def get_thread(thread_id: str, user: User = Depends(current_user)):
     t = _threads.get(key)
     if not t:
         raise HTTPException(404, "thread not found")
-    return {"id": thread_id, "messages": t.messages}
+    return {"id": thread_id, "title": t.title, "messages": t.messages}
+
+
+@app.post("/api/threads/{thread_id}/title")
+async def make_thread_title(thread_id: str, user: User = Depends(current_user)):
+    """切换新对话时触发：为旧会话生成一次标题（只改一次，幂等）。"""
+    key = scoped_thread_id(user.id, thread_id)
+    if not _threads.get(key):
+        raise HTTPException(404, "thread not found")
+    title = await ensure_thread_title(user.id, thread_id)
+    return {"id": thread_id, "title": title}
 
 
 @app.delete("/api/threads/{thread_id}")
@@ -778,18 +817,49 @@ async def execute_chat_run(
             log.warning("记忆加载失败（降级为空）user=%s: %s", user_id, e)
             memories = []
 
+        # 待澄清冲突：注入下一轮 system prompt，让助理主动反问，不污染记忆条目
+        try:
+            from memory import pending_clarification
+            clarification = pending_clarification(user_id)
+        except Exception:
+            clarification = None
+
         async def memory_writer(uid, user_msg, assistant_msg):
-            """业内标准写入管线（三层）：
-            ① 廉价启发式闸门（瞬时，零成本）→ ② mem0 LLM 语义抽取
-            （ADD/UPDATE/DELETE/NOOP，去重+过时覆盖）→ ③ 后台异步写入
-            （不阻塞 RUN_FINISHED，写入延迟由用户无感知地承担）。"""
-            from memory import is_worth_memorizing, add_conversation
+            """写入治理管线（三层）：
+            ① 廉价规则闸门（寒暄/短句/代码/假设玩笑，零成本）→ ② 一次 LLM 准入与冲突裁决
+            （事实性/置信度 + 矛盾检测；conflict 且非明确纠正 → 登记待澄清、不落库）→
+            ③ 后台异步写入 mem0（旧事实标 superseded 留审计，新事实打置信度标记）。"""
+            from memory import (
+                is_worth_memorizing, add_conversation, judge_candidate,
+                snapshot_ids, stamp_new_facts, mark_superseded,
+                set_pending, clear_pending, get_pending, all_facts_detail,
+            )
             if not is_worth_memorizing(user_msg, assistant_msg):
+                if get_pending(uid):
+                    clear_pending(uid)  # 用户否认/换话题 → 撤销待澄清，避免反复追问
+                return 0
+            verdict = await judge_candidate(uid, user_msg)
+            if not verdict["eligible"]:
+                if verdict["reason"] != "裁决不可用":
+                    clear_pending(uid)
+                log.info("记忆准入拒绝 user=%s reason=%s", uid, verdict["reason"])
+                return 0
+            if verdict["conflict"] and not verdict["correction"]:
+                existing = {x["id"]: x["memory"] for x in all_facts_detail(uid)}
+                old = "；".join(existing.get(i, "")[:80] for i in verdict["conflict_ids"] if existing.get(i))
+                set_pending(uid, {"old_fact": old, "new_fact": user_msg[:120], "reason": verdict["reason"]})
+                log.info("记忆冲突待澄清 user=%s conflict_ids=%s", uid, verdict["conflict_ids"])
                 return 0
             def _write():
                 try:
+                    before = snapshot_ids(uid)
+                    if verdict["conflict"] and verdict["correction"]:
+                        mark_superseded(uid, verdict["conflict_ids"])
                     add_conversation(uid, user_msg, assistant_msg)
-                    log.info("长期记忆写入 user=%s msg_len=%d", uid, len(user_msg))
+                    n = stamp_new_facts(uid, before, verdict["confidence"], verdict["category"])
+                    clear_pending(uid)
+                    log.info("长期记忆写入 user=%s msg_len=%d confidence=%s stamped=%d",
+                             uid, len(user_msg), verdict["confidence"], n)
                     return 1
                 except Exception as e:
                     log.warning("长期记忆写入失败（不影响回复）user=%s: %s", uid, e)
@@ -805,6 +875,7 @@ async def execute_chat_run(
             model=model,
             user_id=user_id,
             memories=memories,
+            clarification=clarification,
             on_memory_write=memory_writer,
             run_id=run_id,
             auto_model=auto_model,
@@ -823,6 +894,10 @@ async def execute_chat_run(
                 if assistant_text:
                     thread.messages.append({"role": "assistant", "content": assistant_text})
                 _threads.persist(thread_id)  # 会话写穿 Redis（跨重启保留）
+                # 聊满 5 轮且尚无标题 → 后台生成一次标题（不阻塞 SSE，只改一次）
+                from title import TITLE_ROUNDS
+                if not thread.title and sum(1 for m in thread.messages if m.get("role") == "user") >= TITLE_ROUNDS:
+                    asyncio.create_task(ensure_thread_title(user_id, thread_id))
     except Exception as e:
         error = str(e)
         log.exception("chat 执行失败 runId=%s user=%s: %s", run_id, user_id, e)

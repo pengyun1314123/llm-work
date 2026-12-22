@@ -62,6 +62,7 @@ def _user_threads(user_id: str) -> list[dict]:
             "scopedKey": key,
             "createdAt": t.created_at,
             "messageCount": len(t.messages),
+            "title": getattr(t, "title", ""),
         }
         for key, t in sorted(pairs, key=lambda x: -x[1].created_at)
     ]
@@ -93,7 +94,11 @@ def _context_preview(user_id: str, messages: list[dict], agent_id: str = "genera
     # 记忆注入
     if memories:
         mem_block = "\n".join(f"- {m}" for m in memories)
-        system_prompt += f"\n\n以下是关于该用户的已知记忆，请酌情参考：\n{mem_block}"
+        system_prompt += (f"\n\n以下是关于该用户的已知记忆，请酌情参考：\n{mem_block}"
+                          "\n（注：以上为历史画像，若与用户当前对话冲突，以当前对话为准。）")
+    pending = memory_mod.pending_clarification(user_id)
+    if pending:
+        system_prompt += "\n\n" + pending
 
     # 历史窗口：orchestrator 取最近 12 条
     window = [
@@ -108,6 +113,7 @@ def _context_preview(user_id: str, messages: list[dict], agent_id: str = "genera
         "说明": "以下为下次调用模型时实际构造的 messages 结构（system + 最近12条历史窗口[+新消息]）",
         "agent": {"id": agent.id, "name": agent.name, "preferred_provider": agent.preferred_provider},
         "willInjectMemories": memories,
+        "pendingClarification": pending,
         "memorySearchError": memories_error,
         "pluginAddons": addons,
         "historyWindow": {"used": len(window), "max": 12, "totalStored": len(messages or [])},
@@ -139,6 +145,9 @@ async def profile(user: User = Depends(_dbg_user)):
         "threads": {"count": len(_user_threads(uid)), "items": _user_threads(uid)},
         "longTermMemory": {
             "count": len(facts_detail),
+            "activeCount": sum(1 for f in facts_detail if not f["superseded"]),
+            "supersededCount": sum(1 for f in facts_detail if f["superseded"]),
+            "pendingConflicts": len(memory_mod.get_pending(uid)),
             "provider": "mem0 + Qdrant(.mem0_data)",
             "avgScore": round(sum(f["score"] for f in facts_detail) / len(facts_detail), 3) if facts_detail else 0,
             "seedCount": sum(1 for f in facts_detail if f["seed"]),
@@ -162,6 +171,14 @@ async def long_term_memory(user: User = Depends(_dbg_user)):
         "userId": uid,
         "count": len(items),
         "storage": "Qdrant local @ backend/.mem0_data（embedding: 智谱 embedding-3）",
+        "governance": {
+            "minFactConfidence": memory_mod.MIN_FACT_CONFIDENCE,
+            "minInjectConfidence": memory_mod.MIN_INJECT_CONFIDENCE,
+            "pendingConflicts": memory_mod.get_pending(uid),
+            "pendingClarification": memory_mod.pending_clarification(uid),
+            "说明": "写入前规则闸门+LLM 事实性/置信度准入；矛盾且非明确纠正 → 登记待澄清、不自动覆盖；"
+                    "确认纠正的旧事实标 superseded 留审计；注入按 相关度×置信度×权重×时效 筛选",
+        },
         "forgetPolicy": {
             "model": "score + reinforcement + time decay（指数遗忘，半衰期）",
             "halfLifeDays": memory_mod.HALF_LIFE_DAYS,
@@ -173,6 +190,18 @@ async def long_term_memory(user: User = Depends(_dbg_user)):
         },
         "items": items,
     }
+
+
+@router.delete("/memory/{item_id}")
+async def delete_long_term_memory(item_id: str, user: User = Depends(_dbg_user)):
+    """删除当前用户的一条长期记忆（按 Qdrant point id，严格校验归属）。"""
+    try:
+        ok = await asyncio.to_thread(memory_mod.delete_fact, user.id, item_id)
+    except Exception as e:
+        raise HTTPException(502, f"记忆删除失败：{e}")
+    if not ok:
+        raise HTTPException(404, "记忆条目不存在或不属于当前用户")
+    return {"deleted": item_id, "userId": user.id}
 
 
 @router.get("/threads")

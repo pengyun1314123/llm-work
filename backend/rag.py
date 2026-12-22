@@ -25,6 +25,9 @@ if not _DATA_DIR.exists():
 
 _ZHIPU_EMBED_URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
 _DIM = 2048
+# 本地向量最低相关度门槛（COSINE）：低于此值视为噪声，不召回、不触发 RAG。
+# 实测无关噪声 ~0.21-0.24，相关命中通常 >0.5（测试清单 4.2 期望 >0.7），取 0.35 留足余量。
+MIN_RAG_SCORE = float(os.environ.get("RAG_MIN_SCORE", "0.35"))
 _client: QdrantClient | None = None
 _lock = threading.Lock()
 
@@ -169,8 +172,12 @@ def ingest(user_id: str, text: str, title: str = "", source: str = "manual") -> 
     return {"ok": True, "chunks": len(chunks), "title": title, "collection": name}
 
 
-def search(user_id: str, query: str, top_k: int = 4) -> list[dict]:
-    """语义检索，返回 [{text, title, score}]。应用侧按 user_id 二次过滤兜底。"""
+def search(user_id: str, query: str, top_k: int = 4, min_score: float = MIN_RAG_SCORE) -> list[dict]:
+    """语义检索，返回 [{text, title, score}]。
+
+    - 应用侧按 user_id 二次过滤兜底；
+    - 相关度低于 min_score 的片段直接丢弃，避免无阈值强制召回把无关噪声塞进上下文。
+    """
     _ensure_collection(user_id)
     name = _collection(user_id)
     vec = embed([query])[0]
@@ -178,7 +185,7 @@ def search(user_id: str, query: str, top_k: int = 4) -> list[dict]:
     resp = c.query_points(
         collection_name=name,
         query=vec,
-        limit=top_k * 2,
+        limit=max(top_k * 4, 20),  # 多取候选，供阈值过滤后仍能凑够 top_k
         with_payload=True,
     )
     out = []
@@ -186,6 +193,8 @@ def search(user_id: str, query: str, top_k: int = 4) -> list[dict]:
         payload = p.payload or {}
         # 应用侧硬隔离：collection 已按用户分，这里再校验 payload
         if payload.get("user_id") != user_id:
+            continue
+        if p.score < min_score:
             continue
         out.append({
             "text": payload.get("text", ""),
@@ -512,16 +521,51 @@ def search_hybrid(user_id: str, query: str, top_k: int = 4) -> list[dict]:
     return (picked + rest)[:top_k]
 
 
+def should_retrieve(user_id: str, query: str) -> dict:
+    """RAG 门控：判断本轮是否值得挂载 rag_search 工具并注入知识库清单。
+
+    分层判断，尽量避免对无关闲聊/常识问题误触发检索：
+    1) 本地无片段且未绑定远端库 → 直接不启用（零成本）；
+    2) 用本地语义检索做轻量预判，最高相关度 >= MIN_RAG_SCORE → 启用；
+    3) 本地未命中但绑定了远端库 → 启用（远端无法本地预判，交给模型按需决定，
+       但工具描述与清单注入已收紧为「主题明确相关才检索」）；
+    4) 其余 → 不启用，本轮不挂载 rag_search、不注入知识库清单，主模型一轮直接作答。
+
+    返回 {"enabled": bool, "reason": str, "topScore": float}，便于调试与可视化。
+    """
+    try:
+        titles = list_titles(user_id)
+        bound = bound_kb_ids(user_id)
+    except Exception:
+        return {"enabled": False, "reason": "知识库清单读取失败", "topScore": 0.0}
+    local_n = titles.get("count", 0)
+    remote_n = len(bound)
+    if not local_n and not remote_n:
+        return {"enabled": False, "reason": "知识库为空", "topScore": 0.0}
+    top = 0.0
+    if local_n:
+        try:
+            hits = search(user_id, query, top_k=1)
+            top = hits[0]["score"] if hits else 0.0
+        except Exception:
+            top = 0.0
+        if top >= MIN_RAG_SCORE:
+            return {"enabled": True, "reason": "本地命中", "topScore": top}
+    if remote_n:
+        return {"enabled": True, "reason": "已绑定远端知识库", "topScore": top}
+    return {"enabled": False, "reason": "与知识库主题不相关", "topScore": top}
+
+
 def rag_search_tool_def() -> dict:
     return {
         "type": "function",
         "function": {
             "name": "rag_search",
             "description": (
-                "从用户的私有知识库中检索相关文档片段。"
-                "系统提示中若列出了用户知识库的文档清单，凡问题与清单主题相关"
-                "（即使看起来像普通常识问题），都必须先调用本工具检索、基于检索结果回答，"
-                "不要仅凭自身知识直接作答。"
+                "从用户的私有知识库中检索与当前问题明确相关的文档片段。"
+                "仅当问题涉及知识库清单中列出的具体文档主题（如文档标题、专有名词、"
+                "项目/人物/数据等）时才调用本工具；闲聊、常识问答或与知识库主题无关的"
+                "问题请直接用自身知识回答，不要调用本工具。"
             ),
             "parameters": {
                 "type": "object",

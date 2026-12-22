@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -22,6 +23,9 @@ from datetime import datetime
 from pathlib import Path
 
 from mem0 import Memory
+from logging_setup import get_logger
+
+log = get_logger(__name__)
 
 _DATA_DIR = Path(__file__).parent / ".mem0_data"
 if not _DATA_DIR.exists():
@@ -37,6 +41,11 @@ BOOST_PER_USE = 0.15       # 每次被检索使用 +0.15（强化）
 SCORE_CAP = 2.0            # 权重上限
 MAX_MEMORIES_PER_USER = 200  # 单用户记忆总量上限（超出按权重淘汰最低分，业内容量控制）
 MEM_INJECT_MAX_CHARS = 120   # 注入 prompt 时单条记忆截断长度（控制上下文膨胀）
+# ---- 准入与冲突治理（写前判事实性/置信度，矛盾先澄清，写后按置信度注入）----
+MIN_FACT_CONFIDENCE = 0.6    # 低于此置信度的候选事实不落库（fail-closed）
+MIN_INJECT_CONFIDENCE = 0.5  # 低于此置信度的记忆不注入 system prompt
+MAX_JUDGE_CANDIDATES = 20    # 传给裁决 LLM 的已有记忆条数（控制 prompt 体积）
+PENDING_TTL = 3600           # 待澄清冲突有效期（秒），过期自动作废
 
 # ---- 各账号的初始化种子记忆（合理画像，infer=False 直存不走 LLM 抽取）----
 _SEED_MEMORIES: dict[str, list[str]] = {
@@ -206,6 +215,19 @@ _GREETING_RE = re.compile(
     re.IGNORECASE,
 )
 _FORCE_RE = re.compile(r"(记住|记下来|帮我记|以后请记|remember)", re.IGNORECASE)
+# 非稳定事实的廉价规则（零成本挡掉明显的假设/玩笑/角色扮演/测试/不确定表述）
+_NON_FACT_RE = re.compile(
+    r"(假如|假设|要是|如果我是|设想一下|举个例子|打个比方|比如我|"
+    r"开玩笑|逗你|闹着玩|别当真|随便说说|测试一下|做个测试|测试记忆|"
+    r"角色扮演|我们来演|假设你是|只是演示|示例代码|demo|样例|"
+    r"我不确定|我可能|大概吧|也许|记不清了|不是真的|纯属虚构)",
+    re.IGNORECASE,
+)
+
+
+def is_fact_like(user_msg: str) -> bool:
+    """廉价规则：排除明显的假设/玩笑/角色扮演/测试/不确定表述（零成本）。"""
+    return not _NON_FACT_RE.search(user_msg or "")
 
 
 def is_worth_memorizing(user_msg: str, assistant_msg: str) -> bool:
@@ -218,6 +240,8 @@ def is_worth_memorizing(user_msg: str, assistant_msg: str) -> bool:
     """
     u = (user_msg or "").strip()
     a = (assistant_msg or "").strip()
+    if not is_fact_like(u):
+        return False  # 非稳定事实表述即使含"记住"也不放行
     if _FORCE_RE.search(u):
         return True
     if len(u) < 6 or _GREETING_RE.match(u):
@@ -364,19 +388,41 @@ def prune_over_cap(user_id: str) -> int:
 # ---- 检索 / 列出（带强化副作用）----
 
 def search_facts(user_id: str, query: str, top_k: int = 5) -> list[str]:
-    result = get_memory().search(query, filters={"user_id": user_id}, top_k=top_k * 3)
+    """检索并注入长期记忆：过滤 superseded/低置信度，按 相关度×置信度×权重×时效 重排。
+    只有最终入选的条目才强化（避免误记因反复被检索而越滚越牢）。"""
+    result = get_memory().search(query, filters={"user_id": user_id}, top_k=top_k * 6)
     results = result.get("results", []) if isinstance(result, dict) else result
-    owned = _owned(results, user_id)[:top_k]
-    # 业内标准：检索命中 = 记忆被使用 → 强化权重
+    owned = _owned(results, user_id)
+    # 读取治理元数据（superseded / confidence / score / last_used）
+    by_id: dict[str, dict] = {}
     try:
-        ids = [r["id"] for r in owned if r.get("id")]
-        reinforce(user_id, ids)
+        by_id = {str(p.id): (p.payload or {}) for p in _scroll_points(user_id)}
+    except Exception:
+        pass
+    now = time.time()
+    ranked = []
+    for r in owned:
+        pl = by_id.get(str(r.get("id")), {})
+        if pl.get("superseded"):
+            continue  # 已被澄清取代的旧事实，不再注入
+        conf = float(pl["confidence"]) if pl.get("confidence") is not None else 1.0
+        if conf < MIN_INJECT_CONFIDENCE:
+            continue  # 低置信度不注入
+        score = float(pl.get("score", DEFAULT_SCORE))
+        last = _parse_ts(pl.get("last_used")) or _parse_ts(pl.get("created_at")) or now
+        freshness = 0.5 ** (max(0.0, (now - last) / 86400.0) / HALF_LIFE_DAYS)
+        ranked.append((score * conf * (0.5 + 0.5 * freshness), r))
+    ranked.sort(key=lambda x: -x[0])
+    chosen = [r for _, r in ranked[:top_k]]
+    # 业内标准：检索命中 = 记忆被使用 → 强化权重（仅对最终入选条目）
+    try:
+        reinforce(user_id, [r["id"] for r in chosen if r.get("id")])
     except Exception:
         pass
     # 注入截断：单条超长记忆截断，控制注入块的上下文体积
     return [
         (r.get("memory") or r.get("data") or "")[:MEM_INJECT_MAX_CHARS]
-        for r in owned
+        for r in chosen
     ]
 
 
@@ -401,10 +447,184 @@ def all_facts_detail(user_id: str) -> list[dict]:
             "last_used": last_used,
             "created_at": created,
             "seed": bool(pl.get("seed")),
+            "confidence": (round(float(pl["confidence"]), 3) if pl.get("confidence") is not None else None),
+            "category": pl.get("category"),
+            "superseded": bool(pl.get("superseded")),
             "id": str(p.id),
         })
-    out.sort(key=lambda x: -x["score"])
+    out.sort(key=lambda x: (x["superseded"], -x["score"]))
     return out
+
+
+def delete_fact(user_id: str, point_id: str) -> bool:
+    """删除指定记忆点（严格校验归属，杜绝跨用户删除）。返回是否删除成功。"""
+    client = _qdrant()
+    if client is None or not point_id:
+        return False
+    target = next((p for p in _scroll_points(user_id) if str(p.id) == str(point_id)), None)
+    if target is None:
+        return False
+    try:
+        client.delete(collection_name=_collection(), points_selector=[target.id])
+        return True
+    except Exception:
+        return False
+
+
+# ---- 准入与冲突治理（写前判事实性/置信度，矛盾先澄清，旧事实标 superseded 留审计）----
+
+_JUDGE_PROMPT = """你是长期记忆的准入与冲突裁决器。判断本轮用户消息是否包含值得长期保存的、关于用户本人的稳定事实，并与已有记忆比对冲突。
+
+准入标准（只收稳定事实）：
+- 可收：第一人称明确自述的身份/角色/城市/偏好/工作习惯/长期约束，或明确要求助手记住的事实。
+- 不收：玩笑、反讽、假设（如"假如/如果我是"）、角色扮演、引用他人或测试话术、临时任务、问答过程、助理回答里的知识、情绪化一次性表达、不确定表述（"可能/大概/记不清"）。
+
+冲突裁决（关键，务必仔细逐条比对）：
+- 只要新事实与某条已有记忆**不可能同时为真**，就判定 conflict=true 并列出对应条目 id。
+- 冲突包括同一属性的不同取值：姓名/身份、居住城市、职业、年龄、偏好、工作习惯、长期约束等。
+- 中英文表述指向同一属性也必须识别为冲突，例如已有 "User's name is Alice" 而用户说"我叫王小明"，或已有 "Alice 位于北京" 而用户说"我住在杭州"——这两组都是冲突。
+- correction=true 仅当用户明确纠正旧事实（"不是…是…""我之前说错了""其实我是…""改成…""我搬了/改名了"）；若只是平静陈述新值、未明确纠正，correction=false —— 此时应先向用户澄清，不要默默覆盖。
+
+已有记忆（id | 内容）：
+{existing}
+
+用户消息：
+{user_msg}
+
+只输出 JSON，不要多余文字：
+{{"eligible": true/false, "confidence": 0.0-1.0, "category": "identity|preference|constraint|other", "conflict": true/false, "conflict_ids": ["id1"], "correction": true/false, "reason": "<30字内理由>"}}
+"""
+
+_pending: dict[str, list[dict]] = {}
+_pending_lock = threading.Lock()
+
+
+def set_pending(user_id: str, info: dict) -> None:
+    """登记一条待澄清冲突（内存态，与会话同生命周期）。"""
+    with _pending_lock:
+        lst = [x for x in _pending.get(user_id, []) if x.get("new_fact") != info.get("new_fact")]
+        lst.append({**info, "ts": time.time()})
+        _pending[user_id] = lst[-3:]
+
+
+def get_pending(user_id: str) -> list[dict]:
+    now = time.time()
+    with _pending_lock:
+        lst = [x for x in _pending.get(user_id, []) if now - x.get("ts", 0) < PENDING_TTL]
+        _pending[user_id] = lst
+        return list(lst)
+
+
+def clear_pending(user_id: str) -> None:
+    with _pending_lock:
+        _pending.pop(user_id, None)
+
+
+def pending_clarification(user_id: str) -> str | None:
+    """生成注入下一轮 system prompt 的澄清提示（不污染记忆条目与计数）。"""
+    items = get_pending(user_id)
+    if not items:
+        return None
+    lines = [
+        f"- 用户此前说「{str(it.get('old_fact', ''))[:80]}」，刚才又说「{str(it.get('new_fact', ''))[:80]}」"
+        for it in items
+    ]
+    return ("【待确认的记忆冲突】\n" + "\n".join(lines) +
+            "\n请先用一句话向用户确认是否要更新这条信息；确认前不要假定旧值或新值正确，也不要把未确认的内容当作已知事实。")
+
+
+async def judge_candidate(user_id: str, user_msg: str) -> dict:
+    """一次轻量 LLM 调用做事实性/置信度准入 + 冲突裁决。
+    fail-closed：模型不可用时拒绝写入（宁可漏记，不可乱记）。"""
+    fallback = {
+        "eligible": False, "confidence": 0.0, "category": "other",
+        "conflict": False, "conflict_ids": [], "correction": False, "reason": "裁决不可用",
+    }
+    try:
+        existing = all_facts_detail(user_id)[:MAX_JUDGE_CANDIDATES]
+    except Exception:
+        existing = []
+    existing_txt = "\n".join(
+        f"{x['id']} | {x['memory'][:80]}" for x in existing if not x["superseded"]
+    ) or "（暂无）"
+    prompt = _JUDGE_PROMPT.format(existing=existing_txt, user_msg=(user_msg or "")[:600])
+    try:
+        from gateway import chat_once
+        msg = await chat_once("deepseek", [{"role": "system", "content": prompt}], temperature=0.0, timeout=20)
+        m = re.search(r"\{.*\}", msg.get("content", "") or "", re.DOTALL)
+        if not m:
+            return fallback
+        d = json.loads(m.group(0))
+        eligible = bool(d.get("eligible"))
+        conf = max(0.0, min(1.0, float(d.get("confidence", 0.0))))
+        if eligible and conf < MIN_FACT_CONFIDENCE:
+            eligible = False
+        valid_ids = {x["id"] for x in existing}
+        ids = [str(i) for i in (d.get("conflict_ids") or []) if str(i) in valid_ids]
+        return {
+            "eligible": eligible,
+            "confidence": round(conf, 3),
+            "category": str(d.get("category", "other"))[:20],
+            "conflict": bool(d.get("conflict")) and bool(ids),
+            "conflict_ids": ids,
+            "correction": bool(d.get("correction")),
+            "reason": str(d.get("reason", ""))[:60],
+        }
+    except Exception as e:
+        log.warning("记忆准入裁决失败（fail-closed，跳过写入）: %s", e)
+        return fallback
+
+
+def snapshot_ids(user_id: str) -> set[str]:
+    """写入前记录已有记忆点 id 集合，用于定位本轮新增条目。"""
+    try:
+        return {str(p.id) for p in _scroll_points(user_id)}
+    except Exception:
+        return set()
+
+
+def stamp_new_facts(user_id: str, before: set[str], confidence: float, category: str) -> int:
+    """给本轮新写入的记忆点补写治理元数据（置信度/类别/来源）。"""
+    client = _qdrant()
+    if client is None:
+        return 0
+    try:
+        new_ids = [p.id for p in _scroll_points(user_id) if str(p.id) not in before]
+        if not new_ids:
+            return 0
+        client.set_payload(
+            collection_name=_collection(),
+            payload={
+                "confidence": round(confidence, 3),
+                "category": category,
+                "source": "conversation",
+                "superseded": False,
+            },
+            points=new_ids,
+        )
+        return len(new_ids)
+    except Exception:
+        return 0
+
+
+def mark_superseded(user_id: str, point_ids: list[str]) -> int:
+    """冲突澄清后把旧事实标为 superseded（留审计轨迹，不再参与检索/注入）。"""
+    client = _qdrant()
+    if client is None or not point_ids:
+        return 0
+    try:
+        owned = {str(p.id): p.id for p in _scroll_points(user_id)}
+        ids = [owned[i] for i in point_ids if i in owned]
+        if not ids:
+            return 0
+        client.set_payload(
+            collection_name=_collection(),
+            payload={"superseded": True, "superseded_at": time.time()},
+            points=ids,
+        )
+        return len(ids)
+    except Exception:
+        return 0
 
 
 # ---- 初始化：按账号播种种子记忆 ----

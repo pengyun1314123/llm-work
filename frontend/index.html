@@ -149,7 +149,7 @@
 <body>
 <div class="sidebar">
   <div class="brand">◈ llm-<span>work</span> 交互验证</div>
-  <button class="newbtn" onclick="newThread()">+ 新对话</button>
+  <button class="newbtn" onclick="startNewThread()">+ 新对话</button>
   <div class="threads" id="threads"></div>
   <div class="sidefoot"><span class="dot off" id="statusDot"></span><span id="statusText">检测服务中…</span></div>
 </div>
@@ -307,7 +307,8 @@ function subscribeEvents(){
     try{
       const d=JSON.parse(ev.data);
       const t=(d.type||"").toLowerCase();
-      if(t.startsWith("task_")||t==="schedule_push"){
+      if(t==="thread_titled"){ loadThreads(); }
+      else if(t.startsWith("task_")||t==="schedule_push"){
         toast((d.message||d.type||"通知"), t.includes("failed")?"#c0392b":(t.includes("resumed")?"#e67e22":"#27ae60"));
         if(document.getElementById("taskModal").classList.contains("show")) loadTasks();
       }
@@ -619,7 +620,8 @@ function loadThreads(){
     const box=document.getElementById("threads"); box.innerHTML="";
     j.threads.forEach(t=>{
       const d=el("div","thread"+(t.id===currentThread?" active":""));
-      d.appendChild(el("span",null,"💬 对话 "+t.id.slice(-6)));
+      d.title=t.title?t.title+"（"+t.id+"）":t.id;
+      d.appendChild(el("span",null,"💬 "+(t.title||"对话 "+t.id.slice(-6))));
       const del=el("span","del","✕");
       del.onclick=(ev)=>{ev.stopPropagation();fetch(API+"/api/threads/"+t.id,{method:"DELETE",headers:authHeaders()}).then(()=>{if(t.id===currentThread)newThread();loadThreads();});};
       d.appendChild(del);
@@ -629,6 +631,15 @@ function loadThreads(){
   });
 }
 function newThread(){ currentThread=null; document.getElementById("messages").innerHTML=""; if(forcedAgentId)setAgentChipForced(); else document.getElementById("agentChip").textContent="未路由"; loadThreads(); }
+async function startNewThread(){
+  const old=currentThread;
+  newThread();
+  if(old){
+    // 切换新对话时触发一次标题生成（后端幂等，只改一次）
+    try{ await fetch(API+"/api/threads/"+encodeURIComponent(old)+"/title",{method:"POST",headers:authHeaders()}); }catch(e){}
+    loadThreads();
+  }
+}
 async function switchThread(id){
   currentThread=id; const j=await (await fetch(API+"/api/threads/"+id,{headers:authHeaders()})).json();
   const box=document.getElementById("messages"); box.innerHTML="";
@@ -676,6 +687,11 @@ function handleEvent(e){
     showConfirm(e.value);
   }
   else if(t==="CUSTOM" && e.name==="confirmation_result"){ removeConfirm(e.value.toolCallId); }
+  else if(t==="CUSTOM" && e.name==="rag_gate"){
+    if(currentAssistantEl && e.value && e.value.enabled===false && e.value.reason!=="未启用 RAG"){
+      const r=currentAssistantEl.reason; r.style.display="block"; r.textContent+=` ｜ 知识库未检索（${e.value.reason}）`;
+    }
+  }
   else if(t==="CUSTOM" && e.name==="memory_loaded"){
     if(currentAssistantEl){ const r=currentAssistantEl.reason; r.style.display="block"; r.textContent+=` ｜ 已加载 ${e.value.count} 条记忆`; }
   }

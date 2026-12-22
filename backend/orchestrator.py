@@ -26,7 +26,7 @@ from a2a import delegate_tool_def, CARDS
 from a2ui import render_ui_tool_def, validate_component
 from routing_policy import select_model, estimate_tokens, estimate_cost, record_cost
 from rag import rag_search_tool_def, list_titles as rag_list_titles, bound_kb_ids as rag_bound_kbs
-from rag import search_hybrid as rag_search_hybrid
+from rag import search_hybrid as rag_search_hybrid, should_retrieve as rag_should_retrieve
 from vision import describe_stream
 from plugins import enabled_prompt_addons
 import dataset as dataset_collector
@@ -109,6 +109,7 @@ async def run_agent(
     model: str | None = None,
     user_id: str = "anonymous",
     memories: list[str] | None = None,
+    clarification: str | None = None,
     on_memory_write=None,
     force_agent_id: str | None = None,
     run_id: str | None = None,
@@ -177,6 +178,21 @@ async def run_agent(
     yield custom("agent", {"id": agent.id, "name": agent.name})
     yield state_snapshot({"phase": "agent_selected", "agent": agent.id})
 
+    # 1.5) RAG 门控：仅当 Agent 启用 RAG 且本轮与知识库主题相关时，才挂载 rag_search 工具
+    rag_gate: dict = {"enabled": False, "reason": "未启用 RAG", "topScore": 0.0}
+    if agent.use_rag:
+        try:
+            rag_gate = await asyncio.to_thread(rag_should_retrieve, user_id, user_message)
+        except Exception as e:
+            log.warning("RAG 门控失败（跳过检索）user=%s: %s", user_id, e)
+            rag_gate = {"enabled": False, "reason": "门控异常", "topScore": 0.0}
+        rag_enabled = bool(rag_gate.get("enabled"))
+        yield custom("rag_gate", rag_gate)
+        log.info("RAG 门控 runId=%s user=%s enabled=%s reason=%s top=%.3f",
+                 run_id, user_id, rag_enabled, rag_gate.get("reason", ""), rag_gate.get("topScore", 0.0))
+    else:
+        rag_enabled = False
+
     use_provider = provider or agent.preferred_provider
     use_model = model or agent.preferred_model or None
     # 智能选模：未显式指定模型且 Agent 未配首选模型时，按复杂度自动选（auto_model 由 app 层开启）
@@ -191,7 +207,7 @@ async def run_agent(
         tools = tools + [delegate_tool_def()]
     if agent.use_a2ui:
         tools = tools + [render_ui_tool_def()]
-    if agent.use_rag:
+    if rag_enabled:
         tools = tools + [rag_search_tool_def()]
 
     # 挂载 MCP 外部工具（失败降级：仅用内置工具）。支持多服务，按工具名路由到对应服务。
@@ -249,10 +265,13 @@ async def run_agent(
         yield custom("plugins_loaded", {"count": len(addons)})
     if memories:
         mem_block = "\n".join(f"- {m}" for m in memories)
-        system_prompt += f"\n\n以下是关于该用户的已知记忆，请酌情参考：\n{mem_block}"
+        system_prompt += (f"\n\n以下是关于该用户的已知记忆，请酌情参考：\n{mem_block}"
+                          "\n（注：以上为历史画像，若与用户当前对话冲突，以当前对话为准。）")
         yield custom("memory_loaded", {"count": len(memories), "items": memories[:5]})
-    # 知识库清单注入（RAG 触发关键）：模型"看得见"库里有什么，才会主动检索
-    if agent.use_rag:
+    if clarification:
+        system_prompt += "\n\n" + clarification
+    # 知识库清单注入：仅在门控判定本轮相关时注入，且措辞收紧为「主题明确相关才检索」
+    if rag_enabled:
         try:
             kb = await asyncio.to_thread(rag_list_titles, user_id)
             bound = await asyncio.to_thread(rag_bound_kbs, user_id)
@@ -265,9 +284,10 @@ async def run_agent(
                 ) if p]
                 system_prompt += (
                     f"\n\n[用户知识库] 共 {kb['count']} 个本地片段。{'；'.join(parts)}。"
-                    "当用户的问题可能与上述知识库主题相关时（包括看似常识性的提问），"
-                    "请先调用 rag_search 工具检索知识库，再基于检索到的内容回答"
-                    "（检索结果会标注来源为本地或远端）。"
+                    "仅当问题明确涉及上述文档或知识库的具体主题（如文档标题、专有名词、"
+                    "人物/项目/数据等）时，才调用 rag_search 检索并基于检索结果回答"
+                    "（结果标注本地/远端来源）；与这些主题无关的闲聊、常识或通用问题"
+                    "请直接回答，不要调用检索。"
                 )
                 yield custom("kb_loaded", {
                     "chunks": kb["count"],
